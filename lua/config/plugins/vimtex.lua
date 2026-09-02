@@ -5,7 +5,8 @@ return {
     enabled = true,
     init = function()
       vim.g.vimtex_view_method = "skim"
-      vim.g.vimtex_compiler_method = "tectonic"
+      vim.g.vimtex_compiler_method = "latexmk"
+      vim.g.vimtex_complete_close_braces = 1
 
       function ToggleCompiler()
         if vim.g.vimtex_compiler_method == "tectonic" then

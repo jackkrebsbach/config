@@ -34,11 +34,10 @@ return {
     { condition = tex.in_mathzone }
   ),
   -- INTEGRAL with upper and lower limit
-  s({ trig = "([^%a])intt", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
+  s({ trig = "intt", snippetType = "autosnippet" },
     fmta(
-      "<>\\int_{<>}^{<>}",
+      "\\int_{<>}^{<>}",
       {
-        f(function(_, snip) return snip.captures[1] end),
         i(1),
         i(2),
       }
@@ -46,21 +45,18 @@ return {
     { condition = tex.in_mathzone }
   ),
   -- INTEGRAL from positive to negative infinity
-  s({ trig = "([^%a])intf", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
+  s({ trig = "intf", snippetType = "autosnippet" },
     fmta(
-      "<>\\int_{\\infty}^{\\infty}",
-      {
-        f(function(_, snip) return snip.captures[1] end),
-      }
+      "\\int_{\\infty}^{\\infty}",
+      {}
     ),
     { condition = tex.in_mathzone }
   ),
   -- MATRIX, i.e. \vec
-  s({ trig = "([^%a])mt", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
+  s({ trig = "mt", snippetType = "autosnippet" },
     fmta(
-      "<>\\mat{<>}",
+      "\\mat{<>}",
       {
-        f(function(_, snip) return snip.captures[1] end),
         d(1, get_visual),
       }
     ),

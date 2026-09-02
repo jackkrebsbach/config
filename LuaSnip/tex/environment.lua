@@ -15,11 +15,8 @@ local d = ls.dynamic_node
 
 return {
   s(
-    { trig = "([^%a])mm", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
-    fmta("<>$<>$", {
-      f(function(_, snip)
-        return snip.captures[1]
-      end),
+    { trig = "mm", snippetType = "autosnippet" },
+    fmta("$<>$", {
       d(1, get_visual),
     },
       { delimiters = "<>", }
