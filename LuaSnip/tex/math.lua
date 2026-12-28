@@ -10,7 +10,29 @@ local i = ls.insert_node
 local f = ls.function_node
 local d = ls.dynamic_node
 
+local greek = {}
+for name in ("alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi pi rho sigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega"):gmatch("%a+") do
+  greek["\\" .. name] = true
+end
+
 return {
+  -- BOLD: bf and bs, or straight after a letter or Greek command (Ibf, \Phibs)
+  s({ trig = "bf", snippetType = "autosnippet" },
+    fmta("\\mathbf{<>}", { d(1, get_visual) }),
+    { condition = tex.in_mathzone }
+  ),
+  s({ trig = "bs", snippetType = "autosnippet" },
+    fmta("\\boldsymbol{<>}", { d(1, get_visual) }),
+    { condition = tex.in_mathzone }
+  ),
+  s({ trig = "%f[%a\\](\\?%a+)b([fs])", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
+    f(function(_, snip)
+      return (snip.captures[2] == "f" and "\\mathbf{" or "\\boldsymbol{") .. snip.captures[1] .. "}"
+    end),
+    { condition = function(_, _, captures)
+      return (#captures[1] == 1 or greek[captures[1]]) and tex.in_mathzone()
+    end }
+  ),
   -- SUPERSCRIPT
   s({ trig = "([%w%)%]%}])'", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
     fmta(

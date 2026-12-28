@@ -13,22 +13,150 @@ if blink and not blink.sources.per_filetype.markdown then
   end
 end
 
-local width, font, spacing = 75, "JetBrainsMono-Medium 16", 1.08
+-- This nvim-treesitter expects one node per capture, but Neovim 0.12 passes a
+-- list, which breaks every note with a fenced language.
+vim.treesitter.query.add_directive("set-lang-from-info-string!", function(match, _, buf, pred, metadata)
+  local node = match[pred[2]]
+  if type(node) == "table" then node = node[#node] end
+  if not node then return end
+  local lang = vim.treesitter.get_node_text(node, buf):lower():match("[%w_+-]+") or ""
+  metadata["injection.language"] = vim.filetype.match({ filename = "a." .. lang }) or lang
+end, { force = true })
+
+-- Positron's colors for R and Python, in notes and in their own files.
+local code_colors = {
+  dark = {
+    plain = "#CCCCCC", text = "#D4D4D4", variable = "#9CDCFE", constant = "#4FC1FF", call = "#DCDCAA", type = "#4EC9B0", string = "#CE9178",
+    escape = "#D7BA7D", regexp = "#D16969", number = "#B5CEA8", comment = "#6A9955", keyword = "#569CD6", control = "#C586C0",
+    brackets = { "#FFD700", "#DA70D6", "#179FFF" },
+  },
+  light = {
+    plain = "#3B3B3B", text = "#000000", variable = "#001080", constant = "#0070C1", call = "#795E26", type = "#267F99", string = "#A31515",
+    escape = "#EE0000", regexp = "#811F3F", number = "#098658", comment = "#008000", keyword = "#0000FF", control = "#AF00DB",
+    brackets = { "#0431FA", "#319331", "#7B3814" },
+  },
+}
+local code_groups = {
+  plain = "punctuation.delimiter",
+  text = "operator",
+  variable = "variable variable.parameter variable.member",
+  constant = "constant",
+  call = "function function.call function.builtin function.method function.method.call attribute attribute.builtin",
+  type = "type type.builtin type.definition constructor module module.builtin",
+  string = "string string.documentation",
+  escape = "string.escape",
+  regexp = "string.regexp",
+  number = "number number.float",
+  comment = "comment keyword.directive",
+  keyword = "keyword.function keyword.type keyword.operator keyword.coroutine boolean constant.builtin variable.builtin punctuation.special function.macro",
+  control = "keyword keyword.import keyword.conditional keyword.repeat keyword.return keyword.exception",
+}
+local function color_code(name)
+  local c = code_colors[name]
+  for _, lang in ipairs({ "r", "python" }) do
+    for color, captures in pairs(code_groups) do
+      for capture in captures:gmatch("%S+") do vim.api.nvim_set_hl(0, "@" .. capture .. "." .. lang, { fg = c[color] }) end
+    end
+    for depth, fg in ipairs(c.brackets) do vim.api.nvim_set_hl(0, "@punctuation.bracket." .. depth .. "." .. lang, { fg = fg }) end
+  end
+end
+
+-- Color brackets by how deeply they are nested.
+local bracket = { ["("] = 1, ["["] = 1, ["[["] = 1, ["{"] = 1, [")"] = 0, ["]"] = 0, ["]]"] = 0, ["}"] = 0 }
+local depths = {}
+local function bracket_depth(node, at)
+  local depth, parent = 0, node:parent()
+  while parent do
+    local kind = parent:type()
+    if bracket[parent:child(0):type()] == 1 and kind ~= "interpolation" then
+      depth = depth + 1
+    elseif kind ~= "interpolation" and kind ~= "program" and kind ~= "module" and kind ~= "block" then
+      local open = 0
+      for child in parent:iter_children() do
+        local _, _, start = child:start()
+        if start > at then break end
+        local side = bracket[child:type()]
+        if side == 1 or (side == 0 and start < at) then open = side end
+      end
+      depth = depth + open
+    end
+    parent = parent:parent()
+  end
+  return (depth - 1) % 3 + 1
+end
+vim.treesitter.query.add_predicate("bracket-depth?", function(match, _, buf, pred)
+  local node = match[pred[2]]
+  if type(node) == "table" then node = node[#node] end
+  local _, _, at = node:start()
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  if depths.buf ~= buf or depths.tick ~= tick then depths = { buf = buf, tick = tick } end
+  depths[at] = depths[at] or bracket_depth(node, at)
+  return depths[at] == tonumber(pred[3])
+end, { force = true })
+for lang, extra in pairs({
+  r = [[
+    (function_definition name: "function" @keyword)
+    (for_statement "in" @operator)
+    (dots) @variable
+    ["$" "@" ":"] @keyword.operator
+    ["::" ":::"] @punctuation.delimiter
+    (extract_operator rhs: (identifier) @variable.member)
+    (call function: (extract_operator rhs: (identifier) @function.method.call))
+  ]],
+  python = [[
+    (function_definition name: (identifier) @function)
+    (parameters (identifier) @variable.parameter)
+    (for_statement "in" @keyword.repeat)
+    (for_in_clause "in" @keyword.repeat)
+    (await "await" @keyword)
+    (import_from_statement name: (dotted_name (identifier) @function) (#lua-match? @function "^%l"))
+    (import_from_statement name: (aliased_import name: (dotted_name (identifier) @function) alias: (identifier) @function) (#lua-match? @function "^%l"))
+  ]],
+}) do
+  local text = ""
+  for _, file in ipairs(vim.treesitter.query.get_files(lang, "highlights")) do
+    text = text .. table.concat(vim.fn.readfile(file), "\n") .. "\n"
+  end
+  local brackets = lang == "r" and '["(" ")" "{" "}" "[" "]" "[[" "]]"]' or '["(" ")" "{" "}" "[" "]"]'
+  for depth = 1, 3 do
+    extra = extra .. ("(%s @punctuation.bracket.%d (#bracket-depth? @punctuation.bracket.%d %d))\n"):format(brackets, depth, depth, depth)
+  end
+  vim.treesitter.query.set(lang, "highlights", text .. extra)
+end
+color_code("dark")
+
+local width, font, spacing = 75, "JetBrainsMono-Medium 14", 1.03
 -- Notion's font, for the title and top bar. The terminal needs a monospace.
 local inter = vim.fn.expand("~/Library/Fonts/Inter-")
 local themes = {
   dark = {
     paper = "#1c1c1c", text = "#dadada", muted = "#b3b3b3", accent = "#b39afa", strong = "#ffffff",
     heading = "#dadada", subheading = "#dadada", link = "#b39afa", underline = "#b39afa", code = "#292929", bullet = "#a0a0a0", visual = "#44375f", cursor = "#ffffff", cursor_text = "#000000",
-    stroke = 0.2, menu = "#262626", selection = "#3a3a3a",
+    stroke = 0.08, menu = "#262626", selection = "#3a3a3a",
   },
   light = {
     paper = "#ffffff", text = "#2c2c2b", muted = "#787774", accent = "#6940a5", strong = "#2c2c2b",
     heading = "#2c2c2b", subheading = "#2c2c2b", link = "#2c2c2b", underline = "#bcbbb8", code = "#f1f0ef", bullet = "#787774",
     visual = "#d3e5f2", cursor = "#2c2c2b", cursor_text = "#ffffff",
-    stroke = 0.3, menu = "#f9f8f7", selection = "#e9e8e6",
+    stroke = 0.08, menu = "#f9f8f7", selection = "#e9e8e6",
   },
 }
+-- Just enough LaTeX for math. The full editor rules are slow.
+local math_query = [[
+  [(inline_formula) (displayed_equation) (math_environment)] @markup.math
+  (word) @math.variable
+  (letter) @math.variable
+  ((word) @math.number (#lua-match? @math.number "^[%d.]+$"))
+  ((letter) @math.number (#lua-match? @math.number "^%d$"))
+  (text_mode content: (curly_group (text (word) @math.text)))
+  (command_name) @math.command
+  (text_mode command: _ @math.command)
+  (begin command: _ @math.control name: (curly_group_text (text) @math.environment))
+  (end command: _ @math.control name: (curly_group_text (text) @math.environment))
+  (math_delimiter left_command: _ @math.control right_command: _ @math.control)
+  ["$" "$$" "\\(" "\\)" "\\[" "\\]"] @math.delimiter
+  ["{" "}"] @math.bracket
+]]
 local theme
 local api = vim.api
 local styles = api.nvim_create_namespace("phd.writing")
@@ -87,6 +215,7 @@ local function apply_colors()
   local function colors(names, spec)
     for name in names:gmatch("%S+") do api.nvim_set_hl(0, name, spec) end
   end
+  color_code(t == themes.light and "light" or "dark")
   colors("Normal NormalNC MsgArea MsgSeparator StatusLine StatusLineNC", { fg = t.text, bg = t.paper })
   colors("NormalFloat Pmenu", { fg = t.text, bg = t.menu })
   colors("PmenuSel", { fg = t.text, bg = t.selection })
@@ -96,8 +225,21 @@ local function apply_colors()
   colors("BlinkCmpLabelMatch", { fg = t.accent, bold = true })
   colors("WritingLabel", { fg = t.muted })
   colors("WritingCitation", { fg = t.accent })
+  colors("WritingCode", { bg = t.code })
+  colors("MoltenVirtualText", { fg = t.muted })
+  colors("MoltenCell", {})
+  colors("WritingOutlineLink", { fg = t.text })
+  colors("WritingOutlineOver", { fg = t.muted, bg = t.menu })
   colors("WritingHeading @markup.heading @markup.strong @markup.strong.markdown_inline", { fg = t.text, bold = true })
   colors("@markup.math @markup.math.latex", { fg = t.strong })
+  local c = code_colors[t == themes.light and "light" or "dark"]
+  for name, fg in pairs({
+    command = c.call, control = c.control, environment = c.type, variable = c.variable,
+    number = c.number, text = c.string, delimiter = t.muted,
+    bracket = c.brackets[1],
+  }) do
+    colors("@math." .. name .. ".latex", { fg = fg })
+  end
   colors("@markup.raw.markdown_inline", { fg = t.text, bg = t.code })
   colors("ObsidianBullet @markup.list", { fg = t.bullet })
   colors("ObsidianRefText @markup.link.label @markup.link.url", { fg = t.link, sp = t.underline, underline = true })
@@ -114,7 +256,7 @@ end
 -- profile on exit, on suspend and when returning to the regular editor.
 local profile = vim.env.ITERM_PROFILE
 local changed, styled = false, false
-local styled_cols
+local styled_cols, styled_rows
 local function can_style_terminal()
   return vim.env.TERM_PROGRAM == "iTerm.app" and not vim.env.TMUX
     and profile and not profile:find("%c") and #api.nvim_list_uis() > 0
@@ -124,7 +266,7 @@ local function terminal_settings()
   local settings = {
     ["Scrollback in Alternate Screen"] = false,
     ["Normal Font"] = font, ["Vertical Spacing"] = spacing,
-    ["Use Non-ASCII Font"] = true, ["Non Ascii Font"] = "MesloLGLDZNFM-Regular 14",
+    ["Use Non-ASCII Font"] = true, ["Non Ascii Font"] = "MesloLGLDZNFM-Regular 12",
   }
   for key, hex in pairs({ Background = theme.paper, Cursor = theme.cursor, ["Cursor Text"] = theme.cursor_text }) do
     local color = { ["Color Space"] = "sRGB", ["Alpha Component"] = 1 }
@@ -157,23 +299,33 @@ local function terminal(on, leaving)
   if on then
     send(profile_command(terminal_settings()))
   else
+    -- Cover the note, so it never shows in the wrong font.
+    local blank = leaving and changed and api.nvim_open_win(api.nvim_create_buf(false, true), false, {
+      relative = "editor", row = 0, col = 0, width = 999, height = 999, zindex = 1000,
+      style = "minimal", border = "none", focusable = false, noautocmd = true,
+    })
+    if blank then
+      vim.wo[blank].winhighlight = "NormalFloat:Normal,EndOfBuffer:Normal"
+      api.nvim__redraw({ flush = true })
+    end
     -- By default iTerm copies the screen into the shell history whenever
     -- Neovim clears it, so keep that off until Neovim is gone.
     send("SetProfile=" .. profile)
     send(profile_command({ ["Scrollback in Alternate Screen"] = false }))
     if leaving then
       -- Let iTerm finish resizing, or the shell draws its prompt too narrow.
-      if changed then
-        local cols, rows = vim.o.columns, vim.o.lines
+      local cols, rows = vim.o.columns, vim.o.lines
+      if changed and (cols ~= styled_cols or rows ~= styled_rows) then
         api.nvim__redraw({ flush = true })
         vim.wait(400, function() return vim.o.columns ~= cols or vim.o.lines ~= rows end, 5)
       end
+      if blank and vim.v.exiting == vim.NIL then api.nvim_win_close(blank, true) end
       api.nvim_ui_send("\027[0m\027[2J\027[H")
       send("SetProfile=" .. profile)
     end
   end
   styled = not leaving
-  styled_cols = vim.o.columns
+  styled_cols, styled_rows = vim.o.columns, vim.o.lines
   changed = on
 end
 
@@ -201,6 +353,7 @@ end
 
 -- A screen clear makes iTerm free images that aren't placed, but Snacks still
 -- counts them as sent. Send the file path again when one comes back.
+local sent_images = setmetatable({}, { __mode = "k" })
 local function resend_images()
   local image = Snacks.image.image
   if image.phd_resend then return end
@@ -220,6 +373,7 @@ local function resend_images()
   local send = image.send
   image.send = function(self)
     send(self)
+    sent_images[self] = true
     for _, p in pairs(self.placements) do Snacks.image.placement.update(p) end
   end
 end
@@ -229,19 +383,38 @@ end
 -- its timeout to attach the inline renderer. Other terminals use Snacks.
 local sessions = setmetatable({}, { __mode = "v" })
 local redrawn = function() end
+local fenced_rows, draw_bar, reflow
+-- iTerm can lose images when the window is tiled beside a PDF, or be measured
+-- halfway through. Measure again and send them all once it stops.
+local resent = assert(vim.uv.new_timer())
+local function restore_images()
+  resent:start(250, 0, vim.schedule_wrap(function()
+    if not view or not inline_terminal() then return end
+    api.nvim_exec_autocmds("VimResized", { group = "snacks.image.terminal" })
+    for image in pairs(sent_images) do
+      if image.sent and next(image.placements) then
+        for _, p in pairs(image.placements) do p._state = nil end
+        image.sent = false
+        image:send()
+      end
+    end
+    draw_bar()
+    reflow(true)
+  end))
+end
+
 local function prepare_images(buf)
   if vim.b[buf].snacks_image_attached or not inline_terminal() then return end
   local image = Snacks.image
   if image.config.enabled == false or not image.config.doc.enabled or not image.config.doc.inline then return end
   image.terminal.detect(function() end)
   if not image.terminal.env().placeholders then return end
-  -- Avoid compiling the full TeX editor's syntax rules for hidden equations.
   -- Keep this override local to the vault buffer and leave existing queries alone.
   local hl = vim.treesitter.highlighter.active[buf]
   local queries = hl and hl._queries
   local factory = queries and queries.markdown and getmetatable(queries.markdown)
   if factory and factory.new and not queries.latex then
-    local ok, query = pcall(factory.new, "latex", "[(inline_formula) (displayed_equation) (math_environment)] @markup.math")
+    local ok, query = pcall(factory.new, "latex", math_query)
     if ok then queries.latex = query end
   end
   local session = image.inline.new(buf)
@@ -337,35 +510,58 @@ local macros = [[
 local function writing_math(win)
   local transforms = Snacks.image.doc.transforms
   local latex = transforms.latex
-  Snacks.image.config.convert.magick.phdmath = {
-    "-density", 432, "{src}[{page}]", "-trim", "+repage",
-    -- Clear the #161616 sizing rule (including its antialiased edges)
-    -- from utils.snacks_math after trimming, preserving the baseline.
-    "-channel", "A", "-fx", "r==22/255 && g==r && b==r ? 0 : a", "+channel", "-depth", "8",
-  }
+  -- Draw at four times the screen's pixels, shrink once, and fill whole cells,
+  -- so the terminal never has to scale an equation.
+  local function pixels(inline)
+    return function()
+      local cell = Snacks.image.terminal.size()
+      local w, h, dpi = cell.cell_width, cell.cell_height, 96 * cell.scale
+      local args = {
+        "-density", dpi * 4, "{src}[{page}]", "-trim", "+repage",
+        -- Clear the #161616 sizing rule (including its antialiased edges)
+        -- from utils.snacks_math after trimming, preserving the baseline.
+        "-channel", "A", "-fx", "r==22/255 && g==r && b==r ? 0 : a", "+channel", "-filter", "Box",
+      }
+      vim.list_extend(args, inline and { "-resize", ("x%d"):format(h) } or { "-resize", "25%" })
+      return vim.list_extend(args, {
+        "-background", "none", "-gravity", inline and "West" or "Center",
+        "-extent", ("%%[fx:ceil(w/%f)*%f]x%%[fx:ceil(h/%f)*%f]"):format(w, w, h, h),
+        -- A little over, or Snacks rounds up to an extra row.
+        "-units", "PixelsPerInch", "-density", dpi + 0.5, "-depth", "8",
+      })
+    end
+  end
+  Snacks.image.config.convert.magick.phdmath = pixels(false)
+  Snacks.image.config.convert.magick.phdinline = pixels(true)
   local cache = {}
   local function render(img, ctx)
     if ctx.buf ~= win.buf or img.ext ~= "math.tex" or not img.content then return latex(img, ctx) end
     local input, tick = img.content, api.nvim_buf_get_changedtick(ctx.buf)
-    if cache.buf ~= ctx.buf or cache.tick ~= tick or cache.theme ~= theme then
-      cache = { buf = ctx.buf, tick = tick, theme = theme, tex = {} }
+    local cell = Snacks.image.terminal.size()
+    local size = cell.cell_width .. "x" .. cell.cell_height
+    if cache.buf ~= ctx.buf or cache.tick ~= tick or cache.theme ~= theme or cache.size ~= size then
+      cache = { buf = ctx.buf, tick = tick, theme = theme, size = size, tex = {} }
     end
+    local inline = not input:find("^%s*%$%$") and not input:find("^%s*\\%[")
+    local ext = inline and "phdinline.tex" or "phdmath.tex"
     if cache.tex[input] then
-      img.ext, img.content = "phdmath.tex", cache.tex[input]
+      img.ext, img.content = ext, cache.tex[input]
       return
     end
     latex(img, ctx)
-    img.ext = "phdmath.tex"
+    img.ext = ext
     img.content = img.content:gsub("(\\selectfont%s*\\color%[HTML%]){%x+}", "%1{" .. theme.strong:sub(2) .. "}"
       -- Outline the glyphs: Computer Modern is thin next to the body font.
       .. "\\special{pdf:literal direct 2 Tr " .. theme.stroke .. " w}", 1)
-    if not input:find("^%s*%$%$") and not input:find("^%s*\\%[") then
+    if inline then
       -- A shorter strut makes inline math match the text's x-height.
       img.content = img.content:gsub("\\rule%[%-5pt%]{0%.4pt}{17pt}}", "\\rule[-4pt]{0.4pt}{15pt}}\\textstyle ", 1)
     end
     if input:find("\\mat%A") or input:find("\\diff%A") then
       img.content = img.content:gsub("\\begin{document}", function(begin) return macros .. begin end, 1)
     end
+    -- Snacks names the image after its source, so note the size there.
+    img.content = img.content .. "\n% " .. size
     cache.tex[input] = img.content
   end
 
@@ -404,7 +600,7 @@ local function writing_math(win)
       -- Snacks halves the width of equations just over one row, shrinking them.
       local size, cell = p.img.info.size, Snacks.image.terminal.size()
       s.loc.height = 1
-      s.loc.width = math.min(cols, math.ceil(size.width / size.height * cell.cell_height / cell.cell_width))
+      s.loc.width = math.min(cols, math.ceil(size.width / size.height * cell.cell_height / cell.cell_width - 0.01))
       if s.loc.width <= p.opts.range[4] - p.opts.range[2] then s.pad, s.pad_col = inline_pad(p, s.loc.width, cols) end
     end
     return s
@@ -431,10 +627,24 @@ local function writing_math(win)
       -- Snacks overlays source rows and puts any excess image rows on
       -- virtual lines. Both parts of the grid need the same left edge.
       local padding = string.rep(" ", left)
+      local r, image = p.opts.range, marks[#marks]
+      if not p.hidden and r[3] > r[1] and #marks == 1 and image.virt_lines and image.row == r[1] - 1 then
+        -- Snacks draws below source that wraps, but its hidden lines still
+        -- take up rows. Draw over the first and fold the others.
+        local first = table.remove(image.virt_lines, 1)
+        image.virt_text = { first[#first] }
+        if #image.virt_lines == 0 then image.virt_lines = nil end
+        table.insert(marks, { row = r[1], col = 0, end_row = r[3] - 1, end_col = 0, conceal_lines = "" })
+      end
       for _, mark in ipairs(marks) do
         -- Snacks clears text concealment while editing, but also folds
         -- source lines beyond the image height, including the closing $$.
-        if p.hidden then mark.conceal_lines = nil end
+        if p.hidden then
+          mark.conceal_lines = nil
+          -- Snacks keeps the image's rows as blanks. Don't leave them inside
+          -- the source, where they land when it wraps.
+          if mark.row + 1 < p.opts.range[3] then mark.virt_lines = nil end
+        end
         if mark.virt_text then
           mark.virt_text_pos, mark.virt_text_win_col = "overlay", left
         end
@@ -487,6 +697,16 @@ api.nvim_set_decoration_provider(headings, {
   on_win = function(_, win) return view ~= nil and win == view.win end,
   on_line = function(_, _, buf, row)
     local line = api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+    -- Shade code, and keep its fences quiet.
+    if fenced_rows(buf)[row + 1] then
+      api.nvim_buf_set_extmark(buf, headings, row, 0, {
+        end_row = row + 1, hl_group = "WritingCode", hl_eol = true, priority = 50, ephemeral = true,
+      })
+      if line:find("^%s*```") or line:find("^%s*~~~") then
+        api.nvim_buf_set_extmark(buf, headings, row, 0, { end_col = #line, hl_group = "WritingLabel", priority = 200, ephemeral = true })
+      end
+      return
+    end
     local indent, marker = line:match("^( *)(#+%s+)%S")
     if not marker then return end
     local node = vim.treesitter.get_node({ bufnr = buf, pos = { row, #indent }, lang = "markdown" })
@@ -496,6 +716,20 @@ api.nvim_set_decoration_provider(headings, {
     })
   end,
 })
+
+-- Neovim hides code fences. Show them in vault notes only.
+local function show_fences(buf)
+  local hl = vim.treesitter.highlighter.active[buf]
+  if not hl then return end
+  local text = ""
+  for _, file in ipairs(vim.treesitter.query.get_files("markdown", "highlights")) do
+    text = text .. table.concat(vim.fn.readfile(file), "\n") .. "\n"
+  end
+  text = text:gsub('%(#set! conceal ""%)%s*%(#set! conceal_lines ""%)', "")
+  hl._queries.markdown = getmetatable(hl:get_query("markdown")).new("markdown", text)
+  -- Nothing hides whole lines now, so skip checking each one after every edit.
+  hl._conceal_line = nil
+end
 
 local function clear_properties()
   if rendered and api.nvim_buf_is_valid(rendered.buf) then
@@ -605,7 +839,7 @@ local function draw_label(side, chunks)
 end
 
 -- One quiet line above the title: where the note lives, then its properties.
-local function draw_bar()
+draw_bar = function()
   if not view or not view.backdrop or not view.backdrop:valid() then return end
   local buf, cols = view.backdrop.buf, vim.o.columns
   if api.nvim_buf_line_count(buf) < 3 then return end
@@ -627,6 +861,8 @@ end
 local function draw_properties(opening)
   if not view or api.nvim_get_current_win() ~= view.win then return end
   local buf, row = api.nvim_get_current_buf(), vim.fn.line(".")
+  -- Following a link puts the cursor on line 1 after the note is styled.
+  opening = opening or view.fresh == buf
   -- Telescope may send CursorMoved before the scheduled BufEnter handler.
   if not opening and (not rendered or rendered.buf ~= buf) then return end
   local tick = vim.b.changedtick
@@ -708,7 +944,7 @@ end
 
 -- Rows inside fenced code, worked out once per edit.
 local fences = {}
-local function fenced_rows(buf)
+fenced_rows = function(buf)
   local tick = api.nvim_buf_get_changedtick(buf)
   if fences.buf == buf and fences.tick == tick then return fences.rows end
   local rows, open = {}, nil
@@ -764,6 +1000,19 @@ local function apply(ns, buf, shown, want)
     entry.marks = nil
   end
   return { buf = buf, tick = tick, count = count, rows = rows }
+end
+
+-- Keep code off the edge of its box.
+local pad, padded = api.nvim_create_namespace("phd.pad"), { rows = {} }
+local function draw_padding()
+  if not view or not view:valid() then return end
+  local buf = view.buf
+  if padded.buf == buf and padded.tick == api.nvim_buf_get_changedtick(buf) then return end
+  local want = {}
+  for i in pairs(fenced_rows(buf)) do
+    put(want, i - 1, i - 1, 0, { virt_text = { { "  ", "WritingCode" } }, virt_text_pos = "inline", right_gravity = false })
+  end
+  padded = apply(pad, buf, padded, want)
 end
 
 -- Neovim wraps by the source text, so hidden TeX and citation keys break a
@@ -967,7 +1216,6 @@ end
 -- Headings in the title's font, one row tall. The image's cells are drawn
 -- with the headings themselves, so scrolling and edits never move an image.
 local head_sizes = { 1.4, 1.2, 1.05 }
-local reflow
 local function flow_soon()
   if flow_queued then return end
   flow_queued = true
@@ -1112,6 +1360,7 @@ local function find_citations(line)
   return found
 end
 
+local draw_outline
 local typed, pause = nil, assert(vim.uv.new_timer())
 local function draw_citations(force)
   if not view or not view:valid() then return end
@@ -1182,6 +1431,7 @@ local function draw_citations(force)
     if vim.deep_equal(before, labels) then return end
     vim.fn.writefile({ vim.json.encode(labels) }, labels_file)
     draw_citations(true)
+    draw_outline(true)
   end)
 end
 require("utils.snacks_math").moved = function() draw_citations() end
@@ -1276,6 +1526,301 @@ local function draw_heading()
   end))
 end
 
+-- Headings, links and backlinks in the left margin. Without room for them,
+-- the pane opens over the note only while it is in use.
+local outline = { ns = api.nvim_create_namespace("phd.outline"), on = true, items = {}, back = {}, timer = assert(vim.uv.new_timer()) }
+
+-- Neovim repaints a float in the menu color when it regains focus, unless this
+-- is set again.
+local function repaint(win)
+  vim.schedule(function()
+    if not api.nvim_win_is_valid(win) then return end
+    local groups = vim.wo[win].winhighlight
+    vim.wo[win][0].winhighlight = ""
+    vim.wo[win][0].winhighlight = groups
+  end)
+end
+
+local function outline_focused()
+  return outline.win and api.nvim_win_is_valid(outline.win) and api.nvim_get_current_win() == outline.win
+end
+
+local function close_outline()
+  if outline.win and api.nvim_win_is_valid(outline.win) then api.nvim_win_close(outline.win, true) end
+  outline.win = nil
+end
+
+local function find_outline(buf)
+  local heads, links, seen, fenced = {}, {}, {}, fenced_rows(buf)
+  local function blank(text) return (" "):rep(#text) end
+  local function link(row, col, text, key, id)
+    if not seen[id] then table.insert(links, { row = row, col = col, text = text, key = key }) end
+    seen[id] = true
+  end
+  for row, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if row > (rendered and rendered.buf == buf and rendered.last or 0) and not fenced[row] then
+      local marker, title = line:match("^ ? ? ?(#+)%s+(.-)%s*#*%s*$")
+      if marker and #marker <= 6 and title ~= "" then
+        title = title:gsub("%[%[[^%]]-|(.-)%]%]", "%1"):gsub("%[%[(.-)%]%]", "%1"):gsub("%[(.-)%]%(.-%)", "%1"):gsub("[*`]", "")
+        table.insert(heads, { row = row, col = 0, text = title, level = #marker })
+      end
+      local found = {}
+      for _, c in ipairs(find_citations(line)) do
+        if c[3] then
+          local label = labels and labels[c[3]]
+          table.insert(found, { c[1], label and label[1] .. " (" .. label[2] .. ")" or "@" .. c[3], c[3], "@" .. c[3] })
+        end
+      end
+      local plain = line:gsub("`[^`]*`", blank):gsub("%$[^$]+%$", blank)
+      for bang, col, target in plain:gmatch("(!?)()%[%[(.-)%]%]") do
+        if bang == "" and not target:find("^@") and not target:find("^papers/") then
+          local path, alias = target:match("^(.-)|(.*)$")
+          table.insert(found, { col - 1, alias or target, nil, path or target })
+        end
+      end
+      for bang, col, text, url in plain:gmatch("(!?)()%[([^%[%]]+)%]%(([^()]+)%)") do
+        if bang == "" then table.insert(found, { col - 1, text, nil, url }) end
+      end
+      table.sort(found, function(a, b) return a[1] < b[1] end)
+      for _, f in ipairs(found) do link(row, unpack(f)) end
+    end
+  end
+  return heads, links
+end
+
+local function find_backlinks(buf)
+  outline.back = {}
+  require("obsidian.note").from_buffer(buf):backlinks_async({}, function(matches)
+    if not view or view.buf ~= buf then return end
+    local back, seen = {}, { [api.nvim_buf_get_name(buf)] = true }
+    for _, m in ipairs(matches) do
+      local path = tostring(m.path)
+      if not seen[path] then table.insert(back, { path = path, line = m.line, text = vim.fn.fnamemodify(path, ":t:r") }) end
+      seen[path] = true
+    end
+    table.sort(back, function(a, b) return a.text < b.text end)
+    outline.back = back
+    draw_outline(true)
+  end)
+end
+
+local function fill_outline(cols)
+  local heads, links = find_outline(view.buf)
+  local lines, items, top = {}, {}, 6
+  for _, h in ipairs(heads) do top = math.min(top, h.level) end
+  local function add(text, item)
+    if vim.fn.strdisplaywidth(text) > cols - 1 then
+      while vim.fn.strdisplaywidth(text) > cols - 2 do text = vim.fn.strcharpart(text, 0, vim.fn.strchars(text) - 1) end
+      text = text .. "…"
+    end
+    table.insert(lines, text)
+    items[#lines] = item
+  end
+  for _, h in ipairs(heads) do add("  " .. ("  "):rep(h.level - top) .. h.text, h) end
+  for _, group in ipairs({ { "Links", links }, { "Backlinks", outline.back } }) do
+    if #group[2] > 0 then
+      if #lines > 0 then add("") end
+      add("  " .. group[1])
+      for _, item in ipairs(group[2]) do add("  " .. item.text, item) end
+    end
+  end
+  if #lines == 0 then add("  No headings or links") end
+  outline.items = items
+  if vim.deep_equal(lines, api.nvim_buf_get_lines(outline.buf, 0, -1, false)) then return end
+  vim.bo[outline.buf].modifiable = true
+  api.nvim_buf_set_lines(outline.buf, 0, -1, false, lines)
+  vim.bo[outline.buf].modifiable = false
+end
+
+-- Brighten the section being read, and keep it in sight.
+local function mark_outline(force)
+  local row, current = api.nvim_win_get_cursor(view.win)[1], nil
+  local count = api.nvim_buf_line_count(outline.buf)
+  for i = 1, count do
+    local item = outline.items[i]
+    if item and item.level and item.row <= row then current = i end
+  end
+  local state = (current or 0) .. (outline_focused() and " focused" or "")
+  if state == outline.marked and not force then return current end
+  outline.marked = state
+  api.nvim_buf_clear_namespace(outline.buf, outline.ns, 0, -1)
+  for i = 1, count do
+    if outline.items[i] and not outline.items[i].level then
+      api.nvim_buf_set_extmark(outline.buf, outline.ns, i - 1, 0, { line_hl_group = "WritingOutlineLink" })
+    end
+  end
+  if current then
+    api.nvim_buf_set_extmark(outline.buf, outline.ns, current - 1, 0, {
+      line_hl_group = "WritingHeading", virt_text = { { "▎", "WritingCitation" } }, virt_text_pos = "overlay",
+    })
+  end
+  if not outline_focused() then api.nvim_win_set_cursor(outline.win, { current or 1, 0 }) end
+  return current
+end
+
+local function leave_outline(restore)
+  local from = outline.from
+  outline.from = nil
+  if not view or not view:valid() then return end
+  if restore and from then api.nvim_win_call(view.win, function() vim.fn.winrestview(from) end) end
+  api.nvim_set_current_win(view.win)
+end
+
+local function choose_outline(row)
+  local item = outline.items[row or vim.fn.line(".")]
+  if not item then return end
+  leave_outline(true)
+  if item.path then
+    vim.cmd("hide edit " .. vim.fn.fnameescape(item.path))
+    return api.nvim_win_set_cursor(0, { item.line, 0 })
+  end
+  vim.cmd("normal! m'")
+  api.nvim_win_set_cursor(0, { item.row, item.col })
+  if item.level then return vim.cmd("normal! zt") end
+  if not item.key then return require("obsidian.actions").follow_link() end
+  local paper = vim.fs.joinpath(tostring(Obsidian.workspace.root), "papers", item.key .. ".md")
+  if vim.uv.fs_stat(paper) and paper ~= api.nvim_buf_get_name(0) then
+    vim.cmd("hide edit " .. vim.fn.fnameescape(paper))
+  end
+end
+
+-- Neovim moves a click in empty space to the nearest line. Only a press and
+-- release on an item's own text opens it.
+local function outline_mouse(buf)
+  local function over()
+    local mouse = vim.fn.getmousepos()
+    -- Ignore clicks beside the note. They land on the covered window.
+    if view and mouse.winid == view.parent_win then return true end
+    if not outline.win or mouse.winid ~= outline.win then return false end
+    local row = vim.fn.line("w0", outline.win) + mouse.winrow - 1
+    local text = api.nvim_buf_get_lines(outline.buf, row - 1, row, false)[1] or ""
+    local hit = mouse.wincol > #text:match("^ *") and mouse.wincol <= vim.fn.strdisplaywidth(text)
+    return true, hit and outline.items[row] and row or nil
+  end
+  local function map(key, action)
+    vim.keymap.set({ "n", "x", "i" }, key, action, { buffer = buf, expr = true, desc = "Outline mouse" })
+  end
+  for _, key in ipairs({ "<LeftMouse>", "<2-LeftMouse>", "<3-LeftMouse>", "<4-LeftMouse>" }) do
+    map(key, function()
+      outline.pressed, outline.hit = over()
+      return outline.pressed and "" or key
+    end)
+  end
+  map("<LeftDrag>", function() return outline.pressed and "" or "<LeftDrag>" end)
+  map("<LeftRelease>", function()
+    if not outline.pressed then return "<LeftRelease>" end
+    local _, row = over()
+    local hit = outline.hit
+    outline.pressed, outline.hit = false, nil
+    if row and row == hit then
+      vim.schedule(function()
+        if api.nvim_get_mode().mode ~= "n" then
+          vim.cmd.stopinsert()
+          vim.cmd("normal! \27")
+        end
+        choose_outline(row)
+      end)
+    end
+    return ""
+  end)
+end
+
+local function step_outline(by)
+  local row = vim.fn.line(".") + by
+  while row >= 1 and row <= vim.fn.line("$") and not outline.items[row] do row = row + by end
+  if outline.items[row] then api.nvim_win_set_cursor(0, { row, 0 }) end
+end
+
+local function toggle_outline()
+  if outline_focused() then
+    outline.on = false
+    leave_outline(true)
+    return close_outline()
+  end
+  if not view then return end
+  outline.on = true
+  draw_outline(true, true)
+end
+
+local function outline_buffer()
+  if outline.buf and api.nvim_buf_is_valid(outline.buf) then return end
+  outline.buf = api.nvim_create_buf(false, true)
+  vim.bo[outline.buf].modifiable = false
+  local function map(keys, action, desc)
+    for key in keys:gmatch("%S+") do vim.keymap.set("n", key, action, { buffer = outline.buf, desc = desc, nowait = true }) end
+  end
+  map("j <Down>", function() step_outline(1) end, "Next")
+  map("k <Up>", function() step_outline(-1) end, "Previous")
+  map("<CR>", function() choose_outline() end, "Open")
+  map("q <Esc>", function() leave_outline(true) end, "Back to the note")
+  vim.keymap.set("n", "<leader>of", toggle_outline, { buffer = outline.buf, desc = "Hide outline" })
+  outline_mouse(outline.buf)
+  -- The other note shortcuts act on the note, not on this pane.
+  for key in ("oo on os ot ob oh og op oe ow ol"):gmatch("%S+") do
+    vim.keymap.set("n", "<leader>" .. key, function()
+      leave_outline(true)
+      api.nvim_feedkeys(vim.keycode("<leader>" .. key), "m", false)
+    end, { buffer = outline.buf })
+  end
+  api.nvim_create_autocmd("WinEnter", { group = group, buffer = outline.buf, callback = function()
+    if not view or not view:valid() then return end
+    outline.from = api.nvim_win_call(view.win, vim.fn.winsaveview)
+    vim.wo[outline.win].cursorline = true
+    repaint(outline.win)
+  end })
+  api.nvim_create_autocmd("WinLeave", { group = group, buffer = outline.buf, callback = function()
+    if outline.win and api.nvim_win_is_valid(outline.win) then vim.wo[outline.win].cursorline = false end
+    vim.schedule(function() draw_outline() end)
+  end })
+  -- Show the part of the note under the cursor. Leaving puts it back.
+  api.nvim_create_autocmd("CursorMoved", { group = group, buffer = outline.buf, callback = function()
+    local row = vim.fn.line(".")
+    local item = outline.items[row]
+    if not outline.from or row == outline.row or not item or not item.row then return end
+    outline.row = row
+    api.nvim_win_call(view.win, function()
+      api.nvim_win_set_cursor(0, { item.row, item.col })
+      vim.cmd("normal! " .. (item.level and "zt" or "zz"))
+    end)
+    mark_outline()
+  end })
+end
+
+draw_outline = function(force, enter)
+  if not view or not view:valid() or api.nvim_win_get_config(view.win).hide then return end
+  local top, left = unpack(api.nvim_win_get_position(view.win))
+  local fits = left >= 24
+  if not outline.on or not (fits or enter or outline_focused()) then return close_outline() end
+  outline_buffer()
+  local cols = fits and math.min(34, left - 4) or math.min(34, vim.o.columns - 4)
+  local config = { relative = "editor", row = top, col = 1, width = cols, height = api.nvim_win_get_height(view.win), zindex = 41 }
+  local place = vim.inspect({ config, fits })
+  if not outline.win or not api.nvim_win_is_valid(outline.win) then
+    outline.win = api.nvim_open_win(outline.buf, false, vim.tbl_extend("error", config, { style = "minimal", border = "none", noautocmd = true }))
+    Snacks.util.wo(outline.win, { wrap = false, winfixbuf = true, foldenable = false, scrolloff = 2 })
+    outline.place = nil
+  end
+  if outline.place ~= place then
+    api.nvim_win_set_config(outline.win, config)
+    vim.wo[outline.win].winhighlight = "CursorLine:PmenuSel,NormalFloat:" .. (fits and "WritingLabel" or "WritingOutlineOver")
+    outline.place, force = place, true
+  end
+  local buf, tick = view.buf, api.nvim_buf_get_changedtick(view.buf)
+  if outline.note ~= buf then
+    outline.note, force = buf, true
+    find_backlinks(buf)
+  end
+  if force or outline.tick ~= tick then
+    outline.tick, force = tick, true
+    fill_outline(cols)
+  end
+  local current = mark_outline(force)
+  if not enter then return end
+  outline.row = current or next(outline.items) and math.min(unpack(vim.tbl_keys(outline.items))) or 1
+  api.nvim_win_set_cursor(outline.win, { outline.row, 0 })
+  api.nvim_set_current_win(outline.win)
+end
+
 -- Apply after Zen has synchronized the new buffer with the underlying
 -- window. Otherwise Neovim also copies the title and margins into that window.
 local settle = assert(vim.uv.new_timer())
@@ -1295,7 +1840,9 @@ local function layout(resize)
   draw_properties(opening)
   draw_heading()
   draw_gaps()
+  draw_padding()
   draw_citations()
+  draw_outline()
   local session = sessions[view.buf]
   if session and (opening or resize) then
     session.span = nil
@@ -1317,6 +1864,7 @@ local function open_layout(win)
     end
     if waiting then vim.on_key(nil, styles) end
     waiting = false
+    draw_outline()
   end
   local function pending_math()
     local session = sessions[opening_buf]
@@ -1355,6 +1903,7 @@ local function open_layout(win)
   if apply_profile and win.backdrop then win.show_note = show_note end
   local function resize()
     if view ~= win or not win:valid() then return end
+    restore_images()
     if resizing then
       layout(true)
       resizing = false
@@ -1468,6 +2017,8 @@ local function start()
     end,
     on_close = function(shown)
       view = nil
+      close_outline()
+      outline.note, outline.from = nil, nil
       settle:stop()
       restore_colors()
       if api.nvim_win_is_valid(parent) then
@@ -1483,6 +2034,8 @@ local function start()
         api.nvim_buf_clear_namespace(shown.buf, gaps, 0, -1)
         api.nvim_buf_clear_namespace(shown.buf, cites, 0, -1)
         api.nvim_buf_clear_namespace(shown.buf, flow, 0, -1)
+        api.nvim_buf_clear_namespace(shown.buf, pad, 0, -1)
+        padded = { rows = {} }
         drawn, flowed, flow_shown, cite_shown, lent = nil, nil, { rows = {} }, { rows = {} }, {}
         vim.b[shown.buf].phd_gaps = nil
       end
@@ -1491,6 +2044,15 @@ local function start()
       terminal(false)
     end,
   })
+  -- Style a new note before it is ever drawn, even while a picker keeps the
+  -- focus. Zen's own handler, added just above, has to copy the buffer first.
+  if view then
+    view:on("BufWinEnter", function(win)
+      if view ~= win or not win:valid() or api.nvim_get_current_win() ~= win.win or not note() then return end
+      layout()
+      win.fresh = win.buf
+    end)
+  end
 end
 
 local function toggle()
@@ -1519,6 +2081,48 @@ local function citations(text)
   return vim.tbl_keys(found)
 end
 
+-- Put what Molten shows under each cell into the exported copy. Nothing runs.
+local function add_outputs(lines)
+  if not package.loaded["output_window"] then return end
+  local outputs, notify = {}, vim.notify
+  vim.notify = function() end
+  for _, kernel in ipairs(vim.fn.MoltenRunningKernels(true)) do
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir)
+    vim.cmd("MoltenSave " .. dir .. "/cells.json " .. kernel)
+    for i, cell in ipairs(vim.json.decode(table.concat(vim.fn.readfile(dir .. "/cells.json"), "\n")).cells) do
+      local row, blocks, printed = cell.span["end"].lineno + 2, {}, ""
+      while lines[row] and not lines[row]:match("^%s*[`~][`~][`~]+%s*$") do row = row + 1 end
+      local function flush()
+        if printed:find("%S") then vim.list_extend(blocks, { "", "``````{.output}", (printed:gsub("%s+$", "")), "``````" }) end
+        printed = ""
+      end
+      for j, chunk in ipairs(cell.chunks) do
+        local image = chunk.data["image/png"] or chunk.data["image/jpeg"]
+        if image then
+          flush()
+          local path = ("%s/%d-%d.%s"):format(dir, i, j, chunk.data["image/png"] and "png" or "jpg")
+          local file = assert(io.open(path, "wb"))
+          file:write(vim.base64.decode((image:gsub("%s", ""))))
+          file:close()
+          vim.list_extend(blocks, { "", "![](" .. path .. "){.output}" })
+        else
+          local text = (chunk.data["text/plain"] or ""):gsub("\27%[[%d;]*m", "")
+          printed = printed .. text .. (text:sub(-1) == "\n" and "" or "\n")
+        end
+      end
+      flush()
+      if #blocks > 0 and lines[row] then
+        local indent = lines[row]:match("^%s*")
+        outputs[row] = (table.concat(blocks, "\n") .. "\n"):gsub("\n", "\n" .. indent)
+      end
+    end
+  end
+  -- Molten announces each save a moment later.
+  vim.schedule(function() vim.notify = notify end)
+  for row, output in pairs(outputs) do lines[row] = lines[row] .. "\n" .. output end
+end
+
 local function export()
   vim.cmd("silent update")
   local root, source = tostring(Obsidian.workspace.root), api.nvim_buf_get_name(0)
@@ -1526,7 +2130,7 @@ local function export()
   local pdf = root .. "/exports/" .. name .. ".pdf"
   vim.fn.mkdir(root .. "/exports", "p")
   local args = {
-    "pandoc", source, "-o", pdf, "--pdf-engine=tectonic",
+    "pandoc", "-", "-o", pdf, "--pdf-engine=" .. root .. "/templates/tectonic",
     "-f", "markdown+autolink_bare_uris+wikilinks_title_after_pipe+lists_without_preceding_blankline+tex_math_single_backslash-blank_before_header-blank_before_blockquote",
     "-H", root .. "/templates/export.tex", "--resource-path", vim.fs.dirname(source) .. ":" .. root .. ":" .. vim.fn.expand("~/Zotero/styles"),
     "--lua-filter", root .. "/templates/links.lua",
@@ -1538,8 +2142,21 @@ local function export()
   local course = property(lines, "course")
   if course then vim.list_extend(args, { "-M", "subtitle=" .. course }) end
   vim.notify("Exporting " .. name .. "…")
+  local text = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
+  -- Pandoc doesn't read ```{r} as code, but it does ```r.
+  local shown = vim.split(text, "\n")
+  add_outputs(shown)
+  local input = table.concat(shown, "\n"):gsub("(\n%s*[`~][`~][`~]+)%s*{(%a[%w+-]*)[^}\n]*}", "%1%2")
+  -- Lists and indented text can hold code without a fence.
+  if not (input:find("```") or input:find("~~~") or input:find("\n%s*\t") or input:find("\n    ")) then
+    table.insert(args, 6, "-H")
+    table.insert(args, 7, root .. "/templates/nocode.tex")
+  end
+  local cache = vim.fn.stdpath("cache") .. "/phd-writing"
+  vim.fn.mkdir(cache, "p")
+  local env = { PHD_AUX = cache .. "/" .. vim.fn.sha256(source):sub(1, 16) .. ".aux" }
   local function run()
-    vim.system(args, { text = true, cwd = root }, vim.schedule_wrap(function(result)
+    vim.system(args, { text = true, cwd = root, stdin = input, env = env }, vim.schedule_wrap(function(result)
       if result.code == 0 then return require("phd_zotcite.beside")(pdf) end
       local message = vim.trim(result.stderr)
       -- TeX counts lines in Pandoc's output, so show that line instead.
@@ -1547,13 +2164,12 @@ local function export()
       if line then
         args[4] = "-"
         vim.list_extend(args, { "-s", "-t", "latex" })
-        local tex = vim.split(vim.system(args, { text = true, cwd = root }):wait().stdout, "\n")
+        local tex = vim.split(vim.system(args, { text = true, cwd = root, stdin = input }):wait().stdout, "\n")
         message = problem .. " in or just above:\n" .. (tex[tonumber(line)] or "")
       end
       vim.notify("Couldn't export " .. name .. "\n" .. message, vim.log.levels.ERROR)
     end))
   end
-  local text = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
   local keys = citations(text)
   if #keys == 0 then return run() end
   require("phd_zotcite.reader").request("bibliography", table.concat(keys, " "), function(found)
@@ -1602,6 +2218,59 @@ end
 
 vim.keymap.set("n", "<leader>oh", homework, { desc = "New homework" })
 
+vim.keymap.set("n", "<leader>og", function()
+  local root, t = tostring(Obsidian.workspace.root), view and theme or themes.dark
+  local c = code_colors[t == themes.light and "light" or "dark"]
+  local function read_labels()
+    labels = labels or vim.fn.filereadable(labels_file) == 1 and vim.json.decode(vim.fn.readfile(labels_file)[1]) or {}
+    return labels
+  end
+  dofile(root .. "/.graph.lua")({
+    root = root, find_citations = find_citations, labels = read_labels,
+    request = function(keys, done)
+      require("phd_zotcite.reader").request("labels", table.concat(keys, " "), function(reply)
+        for key, label in pairs(reply or {}) do labels[key] = label or nil end
+        done()
+      end)
+    end,
+    colors = {
+      Page = { fg = t.text, bg = t.paper }, Picked = { fg = t.strong, bg = t.visual, bold = true },
+      Near = { fg = t.text }, Far = { fg = t.muted }, Link = { fg = t.selection }, Lit = { fg = t.accent },
+      papers = { fg = c.string }, daily = { fg = c.keyword }, concepts = { fg = c.type }, thesis = { fg = c.control },
+      homework = { fg = c.number }, commands = { fg = c.call }, missing = { fg = t.muted }, other = { fg = t.text },
+    },
+  })
+end, { desc = "Graph of the vault" })
+
+-- $$ or mm twice on its own line opens an equation block, unless it closes one.
+local ls = require("luasnip")
+local function opens_block()
+  if not note() then return false end
+  local row, fenced, count = vim.fn.line("."), fenced_rows(0), 0
+  for i, line in ipairs(api.nvim_buf_get_lines(0, 0, row - 1, false)) do
+    if not fenced[i] then count = count + select(2, line:gsub("%$%$", "")) end
+  end
+  return not fenced[row] and count % 2 == 0
+end
+local function block() return { ls.text_node({ "$$", "" }), ls.insert_node(1), ls.text_node({ "", "$$" }) } end
+ls.add_snippets("markdown", {
+  ls.snippet({ trig = "$$", wordTrig = false, snippetType = "autosnippet" }, block(), {
+    condition = function(before)
+      return before:find("^%s*%$%$$") and api.nvim_get_current_line() == before and opens_block()
+    end,
+  }),
+  -- The first mm has already become $$, with the cursor in between.
+  ls.snippet({
+    trig = "$mm", wordTrig = false, snippetType = "autosnippet", priority = 2000,
+    resolveExpandParams = function(_, before)
+      if not before:find("^%s*%$mm$") or api.nvim_get_current_line() ~= before .. "$" or not opens_block() then return end
+      ls.unlink_current()
+      local row = vim.fn.line(".") - 1
+      return { clear_region = { from = { row, #before - 3 }, to = { row, #before + 1 } } }
+    end,
+  }, block()),
+}, { key = "phd" })
+
 local function toggle_theme()
   local name = theme == themes.light and "dark" or "light"
   theme = themes[name]
@@ -1619,9 +2288,12 @@ local function sync()
   if view and api.nvim_get_current_win() == view.win then
     if not note() then view:close() return end
     layout()
+    if view then view.fresh = nil end
   end
   if not note() then return end
   vim.keymap.set("n", "<leader>ow", toggle, { buffer = true, desc = "Toggle vault writing view" })
+  vim.keymap.set("n", "<leader>of", toggle_outline, { buffer = true, desc = "Outline" })
+  outline_mouse(api.nvim_get_current_buf())
   vim.keymap.set("n", "<leader>op", edit_properties, { buffer = true, desc = "Edit note properties" })
   vim.keymap.set("n", "<leader>oe", export, { buffer = true, desc = "Export note to PDF" })
   vim.keymap.set("n", "<leader>ol", toggle_theme, { buffer = true, desc = "Toggle light writing view" })
@@ -1636,6 +2308,7 @@ end
 api.nvim_create_autocmd("User", {
   group = group, pattern = "ObsidianNoteEnter",
   callback = function(ev)
+    if note() then show_fences(ev.buf) end
     if enabled and note() then
       -- Nothing is drawn yet at startup, so change the font right away.
       if vim.v.vim_did_enter == 0 then terminal(true) end
@@ -1644,13 +2317,33 @@ api.nvim_create_autocmd("User", {
     if vim.v.vim_did_enter == 1 then start() end
   end,
 })
-on("VimEnter", sync)
+on("VimEnter", function()
+  -- init.lua sets this to the deprecated copy, which builds a warning for
+  -- every highlighted word.
+  vim.hl = require("vim.hl")
+  -- Without a file to open, start on today's note. Cover the empty screen
+  -- until it is ready.
+  if vim.fn.argc() == 0 and Obsidian and Obsidian.workspace.name == "phd" and #api.nvim_list_uis() > 0
+    and vim.fs.relpath(tostring(Obsidian.workspace.root), vim.fn.getcwd())
+    and api.nvim_buf_get_name(0) == "" and vim.bo.filetype == "" and vim.fn.line2byte(vim.fn.line("$") + 1) <= 2 then
+    local blank = api.nvim_open_win(api.nvim_create_buf(false, true), false, {
+      relative = "editor", row = 0, col = 0, width = vim.o.columns, height = vim.o.lines, zindex = 1000, style = "minimal", border = "none",
+    })
+    vim.wo[blank].winhighlight = "NormalFloat:Normal"
+    terminal(true)
+    vim.cmd("Obsidian today")
+    vim.schedule(function() api.nvim_win_close(blank, true) end)
+  end
+  sync()
+end)
+on("ColorScheme", function() color_code(vim.o.background) end)
 on({ "BufWinEnter", "WinEnter" }, function(ev)
   local win = api.nvim_get_current_win()
   -- Reopening the current note jumps to the covered window. Go back.
   if ev.event == "WinEnter" and view and view:valid() and win == view.parent_win
     and api.nvim_win_get_buf(win) == view.buf and not view.quitting and not view.closed then
-    return api.nvim_set_current_win(view.win)
+    api.nvim_set_current_win(view.win)
+    return repaint(view.win)
   end
   if not view or (win ~= view.win and win ~= view.parent_win) then unfold(win) end
 end)
@@ -1660,7 +2353,11 @@ on({ "BufModifiedSet", "BufFilePost" }, function(ev)
 end)
 on({ "CursorMoved", "CursorMovedI", "TextChanged", "TextChangedI" }, function()
   draw_properties(false)
+  draw_padding()
   draw_citations()
+  if not view or api.nvim_get_current_win() ~= view.win then return end
+  if api.nvim_get_mode().mode:sub(1, 1) ~= "i" then return draw_outline() end
+  outline.timer:start(150, 0, vim.schedule_wrap(function() draw_outline() end))
 end)
 on("ModeChanged", function() draw_citations() end)
 on("VimLeavePre", function()
