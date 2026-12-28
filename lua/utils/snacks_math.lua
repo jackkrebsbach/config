@@ -7,6 +7,18 @@ local strut = [[{\color[HTML]{161616}\rule[-5pt]{0.4pt}{17pt}}]]
 -- Environments that can't be nested inside \[ \]
 local toplevel = { align = true, equation = true, gather = true, multline = true, eqnarray = true, alignat = true, flalign = true }
 
+-- Scrolling drags the cursor through equations. Keep those rendered until a key
+-- or a click puts the cursor somewhere on purpose.
+local before_scroll
+vim.on_key(function(_, typed)
+  local key = typed and typed ~= "" and vim.fn.keytrans(typed) or "<MouseMove>"
+  if key:find("ScrollWheel") then
+    before_scroll = before_scroll or vim.api.nvim_win_get_cursor(0)
+  elseif key ~= "<MouseMove>" then
+    before_scroll = nil
+  end
+end, vim.api.nvim_create_namespace("snacks_math.scroll"))
+
 local function cursor_inside(img)
   if img.buf ~= vim.api.nvim_get_current_buf() then return false end
   local r = img.opts.range
@@ -16,6 +28,7 @@ local function cursor_inside(img)
     local other = vim.fn.line("v")
     return math.min(row, other) <= r[3] and math.max(row, other) >= r[1]
   end
+  if before_scroll and not vim.deep_equal(before_scroll, { row, col }) then return false end
   if r[1] ~= r[3] then return row >= r[1] and row <= r[3] end
 
   local from, to, line = r[2], r[4], r[1]
@@ -44,7 +57,7 @@ function M.setup()
 
   local update = placement.update
   placement.update = function(self)
-    if self.opts.inline and self.opts.conceal then self.hidden = cursor_inside(self) end
+    if self.opts and self.opts.inline and self.opts.conceal then self.hidden = cursor_inside(self) end
     return update(self)
   end
 

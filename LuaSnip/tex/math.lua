@@ -33,6 +33,24 @@ return {
       return (#captures[1] == 1 or greek[captures[1]]) and tex.in_mathzone()
     end }
   ),
+  -- CALLIGRAPHIC: mc, or straight after a letter (Lmc)
+  s({ trig = "mc", snippetType = "autosnippet" },
+    fmta("\\mathcal{<>}", { d(1, get_visual) }),
+    { condition = tex.in_mathzone }
+  ),
+  s({ trig = "%f[%a\\](%a)mc", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
+    f(function(_, snip) return "\\mathcal{" .. snip.captures[1] .. "}" end),
+    { condition = tex.in_mathzone }
+  ),
+  -- BLACKBOARD: bb, or straight after a letter (Rbb)
+  s({ trig = "bb", snippetType = "autosnippet" },
+    fmta("\\mathbb{<>}", { d(1, get_visual) }),
+    { condition = tex.in_mathzone }
+  ),
+  s({ trig = "%f[%a\\](%a)bb", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
+    f(function(_, snip) return "\\mathbb{" .. snip.captures[1] .. "}" end),
+    { condition = tex.in_mathzone }
+  ),
   -- SUPERSCRIPT
   s({ trig = "([%w%)%]%}])'", wordTrig = false, regTrig = true, snippetType = "autosnippet" },
     fmta(

@@ -9,11 +9,6 @@ return {
     },
     config = function()
       require('telescope').setup {
-        pickers = {
-          find_files = {
-            theme = "ivy"
-          }
-        },
         extensions = {
           fzf = {},
           -- inkscape_figures = {}
