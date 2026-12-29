@@ -57,6 +57,135 @@ def preview(v):
         return f"{v.dtype}  " + " ".join(f"{x:.4g}" if v.dtype.kind == "f" else str(x) for x in v.ravel()[:8])
     return " ".join(short.repr(v).split())[:160]
 
+import inspect, re
+
+FRAMES = {
+    "pandas": {"groupby": {"by": 0}, "sort_values": {"by": 0}, "drop": {"labels": 0, "columns": None}, "set_index": {"keys": 0},
+        "merge": {"on": None, "left_on": None, "right_on": None}, "drop_duplicates": {"subset": 0}, "duplicated": {"subset": 0},
+        "pivot": {"index": None, "columns": None, "values": None}, "pivot_table": {"values": 0, "index": None, "columns": None},
+        "melt": {"id_vars": 0, "value_vars": 1}, "nlargest": {"columns": 1}, "nsmallest": {"columns": 1}, "explode": {"column": 0},
+        "value_counts": {"subset": 0}, "get": {"key": 0}, "pop": {"item": 0}, "join": {"on": None}, "resample": {"on": None}, "filter": {"items": None}},
+    "polars": {"select": {"exprs": -1}, "group_by": {"by": -1}, "sort": {"by": 0}, "drop": {"columns": -1}, "join": {"on": None, "left_on": None, "right_on": None},
+        "unique": {"subset": 0}, "explode": {"columns": 0}, "unpivot": {"on": 0, "index": None}, "melt": {"id_vars": 0, "value_vars": 1},
+        "pivot": {"on": 0, "index": None, "values": None}, "partition_by": {"by": -1}, "get_column": {"name": 0}, "with_columns": {"exprs": -1}, "filter": {"predicates": -1}},
+}
+
+def resolve(path):
+    names = path.split(".")
+    value = get_ipython().user_ns.get(names[0])
+    for name in names[1:]:
+        if isinstance(inspect.getattr_static(type(value), name, None), property) and not frame(value):
+            return None
+        value = getattr(value, name, None)
+    return value
+
+def frame(v):
+    module = type(v).__module__.split(".")[0]
+    return module if type(v).__name__ in ("DataFrame", "LazyFrame") and module in ("pandas", "polars") else None
+
+def columns(v):
+    return v.collect_schema().names() if hasattr(v, "collect_schema") else list(v.columns)
+
+def scan(text):
+    calls, quote, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 1
+            elif c == quote[0]:
+                quote = None
+        elif c in "\"'":
+            quote = (c, i)
+        elif c in "([{":
+            calls.append([c, i, 0])
+        elif c in ")]}" and calls:
+            calls.pop()
+        elif c == "," and calls:
+            calls[-1][2] += 1
+        i += 1
+    return calls, quote
+
+def kind(v):
+    return 9 if inspect.ismodule(v) else 7 if inspect.isclass(v) else 2 if inspect.ismethod(v) else 3 if callable(v) else 6
+
+def named(label, value, detail=None, parens=True):
+    item = {"label": label, "kind": kind(value), "sortText": "a" + label, "detail": detail or type(value).__name__}
+    if parens and inspect.isroutine(value):
+        item.update(insertText=label + "($0)", snippet=True)
+    return item
+
+def suggest(before, after):
+    line = before.lstrip()
+    if line[:1] in ("#", "!"):
+        return []
+    calls, quote = scan(before)
+    space, found = get_ipython().user_ns, []
+    if quote:
+        mark, at = quote
+        typed, outside = before[at + 1:], before[:at]
+        end = "" if after.lstrip().startswith(mark) else mark
+        key = re.search(r"([A-Za-z_][\w.]*)\s*\[(\s*\[(?:[^\]]*,)?)?\s*$", outside)
+        if key:
+            v = resolve(key[1])
+            keys = columns(v) if frame(v) else list(v.index) if type(v).__name__ == "Series" and hasattr(v, "index") else list(v) if isinstance(v, dict) and not key[2] else []
+            return [{"label": k + end, "kind": 5, "sortText": "a" + k, "insertText": k + end} for k in keys if isinstance(k, str) and k.startswith(typed)]
+        call = next((c for c in reversed(calls) if c[0] == "("), None)
+        target = call and re.search(r"([A-Za-z_][\w.]*)\.(\w+)\s*$", before[:call[1]])
+        if target:
+            v = resolve(target[1])
+            allowed = FRAMES.get(frame(v), {}).get(target[2], {})
+            word = re.search(r"(\w+)\s*=\s*\[?[^=]*$", outside[call[1]:])
+            if (word[1] in allowed) if word else any(p in (call[2], -1) for p in allowed.values()):
+                return [{"label": str(k), "kind": 5, "sortText": "0" + str(k), "detail": "column", "insertText": str(k) + end} for k in columns(v) if str(k).startswith(typed)]
+        return []
+    number = re.search(r"([A-Za-z_][\w.]*)\[\s*(\d*)$", before)
+    if number and number[2]:
+        v = resolve(number[1])
+        keys = v if isinstance(v, dict) else columns(v) if frame(v) else []
+        return [{"label": str(k), "kind": 5, "sortText": f"a{k}"} for k in keys if type(k) is int and str(k).startswith(number[2])]
+    parens = not re.match(r"\s*(import|from|(async\s+)?def|class)\s", before) and not after.lstrip().startswith("(")
+    attribute = re.search(r"([A-Za-z_][\w.]*)\.(\w*)$", before)
+    if attribute:
+        v = resolve(attribute[1])
+        if v is None:
+            return []
+        if frame(v):
+            found += [{"label": str(k), "kind": 5, "sortText": "0" + str(k), "detail": "column"} for k in columns(v) if str(k).isidentifier()]
+        for name in dir(v):
+            if name.startswith("_") and not attribute[2].startswith("_"):
+                continue
+            static = inspect.getattr_static(type(v), name, None)
+            if isinstance(static, property):
+                found.append({"label": name, "kind": 10, "sortText": "a" + name, "detail": "property"})
+            else:
+                # Some attributes, like mT on a 1-D array, fail when read.
+                try:
+                    found.append(named(name, getattr(v, name, None), parens=parens))
+                except Exception:
+                    found.append({"label": name, "kind": 10, "sortText": "a" + name})
+        return found
+    if re.search(r"(^|[^\w.])\.\w*$", before) or re.search(r"[)\]]\.\w*$", before):
+        return []
+    if calls and calls[-1][0] == "(":
+        start = calls[-1][1]
+        target, inside = re.search(r"([A-Za-z_][\w.]*)\s*$", before[:start]), before[start + 1:]
+        f = target and resolve(target[1])
+        if callable(f) and not re.search(r"\w\s*=\s*[^,=]*$", inside):
+            given = set(re.findall(r"(\w+)\s*=(?!=)", inside))
+            try:
+                parameters = inspect.signature(f).parameters.values()
+            except (ValueError, TypeError):
+                parameters = []
+            found += [{"label": p.name + "=", "kind": 6, "sortText": f"0{i:03d}_{p.name}", "detail": "parameter"}
+                for i, p in enumerate(parameters) if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD) and p.name not in given]
+    typed = re.search(r"\w*$", before)[0]
+    stored = re.match(r"\w*\s*(?:[-+*/%&|^@:]|//|\*\*|<<|>>)?=(?!=)", after) or re.search(r"(?:^|\s)(?:del|global|nonlocal|for|as|lambda)\s+\w*$", before)
+    hidden = get_ipython().user_ns_hidden
+    if not re.match(r"\s*(import|from)\s", before):
+        found += [named(k, v, parens=parens and not stored) for k, v in list(space.items()) if (typed.startswith("_") or not k.startswith("_")) and k not in hidden]
+    return found
+
 def variables():
     ip, found = get_ipython(), []
     for k, v in list(ip.user_ns.items()):
@@ -293,6 +422,8 @@ async def kernel(job):
                     what, value = hidden.pop(parent)
                     if what == "vars":
                         emit(ev="vars", items=json.loads(value or "[]"))
+                    elif isinstance(what, int):
+                        emit(ev="suggest", id=what, items=json.loads(value or "[]"))
                     elif what == "view":
                         emit(ev="view", text=value)
                 continue
@@ -361,6 +492,8 @@ async def kernel(job):
             names[send(m["code"], {"studio_keep": bool(m.get("keep"))})] = m["id"]
         elif op == "complete":
             asked[kc.complete(m["code"], m["pos"])] = m["id"]
+        elif op == "suggest":
+            quiet(m["id"], f"print(__import__('json').dumps(__import__('_studio').suggest({m['before']!r}, {m['after']!r})))")
         elif op == "whole":
             asked[kc.is_complete(m["code"])] = m["id"]
         elif op == "view":

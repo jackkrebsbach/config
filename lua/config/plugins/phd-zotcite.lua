@@ -2,41 +2,30 @@
 -- keeping startup, input and the vault's bibliography files independent.
 local api = vim.api
 local reader = require("phd_zotcite.reader")
+local papers = require("phd_zotcite.papers")
 local request, warn = reader.request, reader.warn
 
-local function citekey()
+local function cited()
   local line = api.nvim_get_current_line()
   local col = api.nvim_win_get_cursor(0)[2] + 1
-  for first, key, last in line:gmatch("()@([%w][%w._%-]*)()") do
-    if col >= first - 1 and col <= last then return (key:gsub("%.$", "")) end
+  for _, pattern in ipairs({ "()%[*@([%w][%w._%-]*)%]*()", "()%[%[papers/([%w][%w._%-]*)%]%]()" }) do
+    for first, key, last in line:gmatch(pattern) do
+      if col >= first and col < last then return (key:gsub("%.md$", ""):gsub("%.$", "")) end
+    end
   end
-  return api.nvim_buf_get_name(0):match("/papers/([%w._%-]+)%.md$")
+end
+local function citekey()
+  return cited() or api.nvim_buf_get_name(0):match("/papers/([%w._%-]+)%.md$")
 end
 
-local function paper(root, key, ref)
-  local path = vim.fs.joinpath(root, "papers", key .. ".md")
-  if api.nvim_buf_get_name(0) == path then return end
-  vim.fn.mkdir(vim.fs.dirname(path), "p")
-  local new = vim.uv.fs_lstat(path) == nil and vim.fn.bufloaded(path) == 0
-  vim.cmd("hide edit " .. vim.fn.fnameescape(path))
-  if not new or vim.bo.modified or api.nvim_buf_line_count(0) ~= 1 or api.nvim_get_current_line() ~= "" then return end
-  api.nvim_buf_set_lines(0, 0, -1, false, {
-    "---", 'id: "' .. key .. '"', "aliases: []", "tags: [paper]", "---", "",
-    "# " .. ref.title:gsub("%s+", " "), "", "[@" .. key .. "] · [Zotero](" .. ref.uri .. ")",
-    "", "## Summary", "", "", "## Connections", "", "", "## Highlights", "",
-  })
-  api.nvim_win_set_cursor(0, { 12, 0 })
-end
-
-local function open_pdf(files)
-  local function open(file)
-    if file then require("phd_zotcite.beside")(file.path) end
-  end
-  if #files == 1 then return open(files[1]) end
-  vim.ui.select(files, { prompt = "Open PDF", format_item = function(file) return file.name end }, open)
-end
-
-local function attach(buf, root)
+local function attach(buf)
+  -- obsidian.nvim maps Enter again each time a note is entered.
+  vim.keymap.set("n", "<CR>", function()
+    local key = cited()
+    if not key then return require("obsidian.actions").smart_action() end
+    vim.schedule(function() papers.open(key) end)
+    return ""
+  end, { expr = true, buffer = buf, desc = "Open citation, link or checkbox" })
   if vim.b[buf].phd_citations then return end
   vim.b[buf].phd_citations = true
   local function map(lhs, action, desc, apply)
@@ -51,8 +40,14 @@ local function attach(buf, root)
       end)
     end, { buffer = buf, desc = desc })
   end
-  map("o", "pdf", "Open PDF beside the note", open_pdf)
-  map("n", "paper", "Open or create paper note", function(ref, key) paper(root, key, ref) end)
+  map("o", "pdf", "Open PDF beside the note", function(files) papers.pdf(files) end)
+  map("O", "pdf", "Open in Zotero's web reader", function(files) papers.pdf(files, true) end)
+  map("n", "paper", "Open or create paper note", function(ref, key) papers.note(key, ref) end)
+  vim.keymap.set("n", "<leader>zb", function()
+    local key = citekey()
+    if not key then return warn("Put the cursor on an @citation or open a paper note.") end
+    papers.mentions(key)
+  end, { buffer = buf, desc = "Find where this paper is cited" })
   map("h", "highlights", "Insert Zotero highlights below cursor", function(lines, _, row)
     local current = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
     if current:find(table.concat(lines, "\n"), 1, true) then return warn("These highlights are already in this note.") end
@@ -65,6 +60,9 @@ return {
   lazy = true,
   module = false,
   init = function()
+    vim.keymap.set("n", "<leader>zp", papers.pick, { desc = "Find a paper" })
+    vim.keymap.set("n", "<leader>zq", function() require("phd_zotcite.beside")() end, { desc = "Close the PDF pane" })
+    vim.keymap.set("n", "<leader>za", function() require("phd_zotcite.add")() end, { desc = "Add a paper to Zotero" })
     local registered = false
     api.nvim_create_autocmd("User", {
       pattern = "ObsidianNoteEnter",
@@ -84,7 +82,7 @@ return {
             if vim.b.phd_citations and vim.v.exiting == vim.NIL then reader.start() end
           end, 450)
         end
-        attach(ev.buf, tostring(Obsidian.workspace.root))
+        attach(ev.buf)
       end,
     })
   end,

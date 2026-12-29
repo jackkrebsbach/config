@@ -39,7 +39,10 @@ end
 local function follow(s)
   local last = api.nvim_buf_line_count(s.console)
   for _, win in ipairs(vim.fn.win_findbuf(s.console)) do
-    if win ~= api.nvim_get_current_win() then api.nvim_win_set_cursor(win, { last, 0 }) end
+    if win ~= api.nvim_get_current_win() then
+      api.nvim_win_set_cursor(win, { last, 0 })
+      api.nvim_win_call(win, function() vim.cmd("normal! zb") end)
+    end
   end
 end
 
@@ -56,7 +59,11 @@ local function append(s, lines, replace)
       api.nvim_buf_set_extmark(s.console, ns, first + i - 1, mark[1], { end_col = mark[2], hl_group = mark[3] })
     end
   end
-  if count > 6000 then api.nvim_buf_set_lines(s.console, 0, 1000, false, {}) end
+  -- Marks outlive the text under them, and would pile up on the next line.
+  if count > 6000 then
+    api.nvim_buf_clear_namespace(s.console, ns, 0, 1000)
+    api.nvim_buf_set_lines(s.console, 0, 1000, false, {})
+  end
   vim.bo[s.console].modifiable = false
   follow(s)
   return math.min(first, api.nvim_buf_line_count(s.console) - #lines)
@@ -109,7 +116,11 @@ local function open(win) return win and api.nvim_win_is_valid(win) end
 
 function M.current() return panes.session end
 
+-- Quick runs finish before this, so nothing flashes.
+local function slow(s) return s.status == "busy" and vim.uv.hrtime() - s.since > 0.19e9 end
+
 function M.status(s)
+  if s.status == "busy" and not slow(s) then return "StudioGreen", "ready" end
   if s.status == "busy" then
     local seconds = math.floor((vim.uv.hrtime() - s.since) / 1e9)
     return "StudioAccent", "running" .. (seconds > 0 and " " .. seconds .. "s" or "")
@@ -281,11 +292,15 @@ function M.new(opts)
   map(s.side, "n", "<CR>", function() if panes.tab == "plots" then M.zoom() else M.view_variable() end end, "Look closer")
   map(s.side, "n", "s", function() save_plot(s) end, "Save plot")
   map(s.side, "n", "o", function() if s.plots[s.at] then vim.ui.open(s.plots[s.at].path) end end, "Open plot in Preview")
-  map(s.side, "n", "q", M.hide, "Close studio")
-  map(s.console, "n", "q", M.hide, "Close studio")
+  map(s.side, "n", "q", M.hide_side, "Close plots and variables")
+  map(s.console, "n", "q", M.hide_console, "Close the console")
   for _, buf in ipairs({ s.side, s.console, s.input }) do
     map(buf, { "n", "i" }, "<C-\\>", M.switch, "Back to the script")
     map(buf, "n", "<leader>rc", M.switch, "Back to the script")
+    map(buf, "n", "<leader>rs", M.hide, "Hide the panes")
+    map(buf, "n", "<leader>rv", function() M.side(s, "variables") end, "Variables")
+    map(buf, "n", "<leader>rp", function() M.side(s, "plots") end, "Plots")
+    map(buf, "n", "<leader>rP", M.zoom, "Enlarge the plot")
   end
   map(s.console, "n", "i a A I", function() M.focus() end, "Type in the console")
 
@@ -358,7 +373,7 @@ function M.new(opts)
   end) })
   map(s.input, { "n", "i" }, "<C-c>", function() M.interrupt(s) end, "Interrupt")
   map(s.input, { "n", "i" }, "<C-l>", function() M.clear(s) end, "Clear console")
-  map(s.input, "n", "q", M.hide, "Close studio")
+  map(s.input, "n", "q", M.hide_console, "Close the console")
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = s.input, callback = function()
     if panes.session == s then M.fit_input() end
   end })
@@ -395,82 +410,125 @@ end
 
 function M.prompt()
   if vim.v.virtnum ~= 0 or vim.v.lnum > 1 then return "   " end
-  return (panes.session.status == "busy" and "%#StudioHint#" or "%#StudioAccent#") .. " › "
+  return (slow(panes.session) and "%#StudioHint#" or "%#StudioAccent#") .. " › "
 end
 
 function M.clear(s)
   vim.bo[s.console].modifiable = true
+  api.nvim_buf_clear_namespace(s.console, ns, 0, -1)
   api.nvim_buf_set_lines(s.console, 0, -1, false, {})
   vim.bo[s.console].modifiable = false
   s.empty, s.partial = true, nil
 end
 
+M.rule = "%#StudioRule#%{repeat('─', winwidth(0))}"
 local function look(win, bar)
   Snacks.util.wo(win, {
     number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0", statuscolumn = "", cursorline = false, list = false,
     wrap = true, linebreak = false, spell = false, winfixbuf = false, fillchars = "eob: ", scrolloff = 0, winbar = bar,
-    statusline = "%#StudioRule#%{repeat('─', winwidth(0))}",
+    statusline = M.rule,
     winhighlight = "WinBar:StudioBar,WinBarNC:StudioBar",
   })
 end
 
+M.look = look
+
 local function dress()
-  look(panes.side, "%{%v:lua.require'studio.session'.side_bar()%}")
+  if open(panes.side) then
+    look(panes.side, "%{%v:lua.require'studio.session'.side_bar()%}")
+    vim.wo[panes.side].wrap = false
+  end
+  if not open(panes.console) then return end
   look(panes.console, "%{%v:lua.require'studio.session'.console_bar()%}")
   look(panes.input, "%#StudioInput# ")
   -- The shaded box sets the input apart, so it needs no line above it.
   vim.wo[panes.console].statusline = "%#StudioBar# "
+  vim.wo[panes.console].statuscolumn = " "
   M.shade()
-  vim.wo[panes.input].winfixheight, vim.wo[panes.side].wrap = true, false
+  vim.wo[panes.input].winfixheight = true
   vim.wo[panes.input].statuscolumn = "%{%v:lua.require'studio.session'.prompt()%}"
+end
+
+local function drop_plot()
+  if panes.session and panes.session.placed then panes.session.placed:close() panes.session.placed = nil end
 end
 
 function M.swap(s)
   if panes.session == s then return end
-  if panes.session and panes.session.placed then panes.session.placed:close() panes.session.placed = nil end
+  drop_plot()
   panes.session = s
-  if not open(panes.console) then return end
-  api.nvim_win_set_buf(panes.side, s.side)
-  api.nvim_win_set_buf(panes.console, s.console)
-  api.nvim_win_set_buf(panes.input, s.input)
+  for _, name in ipairs({ "side", "console", "input" }) do
+    if open(panes[name]) then api.nvim_win_set_buf(panes[name], s[name]) end
+  end
   dress()
   follow(s)
   M.draw_side()
 end
 
+-- The window the panes go around.
+local function editor()
+  if not vim.b.studio_pane then panes.editor = api.nvim_get_current_win() end
+  return open(panes.editor) and panes.editor
+end
+
+-- The console, along the bottom.
 function M.show(s)
-  panes.session = s
-  if open(panes.console) then return end
-  local win = api.nvim_get_current_win()
-  if vim.b.studio_pane then return end
-  local width = math.floor(vim.o.columns * 0.42)
-  panes.editor = win
-  panes.side = api.nvim_open_win(s.side, false, { split = "right", win = win, width = width })
-  panes.console = api.nvim_open_win(s.console, false, { split = "below", win = panes.side, height = math.floor(vim.o.lines * 0.45) })
+  if open(panes.console) then panes.session = s return end
+  if not editor() then return end
+  M.swap(s)
+  panes.console = api.nvim_open_win(s.console, false, { split = "below", win = -1, height = 4 })
   panes.input = api.nvim_open_win(s.input, false, { split = "below", win = panes.console, height = 3 })
   dress()
-  api.nvim_win_set_width(win, vim.o.columns - width - 1)
-  follow(s)
-  M.draw_side()
+  M.fit()
+end
+
+-- Open plots or variables on the right, or close them when they are showing.
+function M.side(s, name)
+  if open(panes.side) then
+    if panes.tab == name then return M.hide_side() end
+    return M.tab(name)
+  end
+  local win = editor()
+  if not win then return end
+  M.swap(s)
+  panes.tab = name
+  panes.side = api.nvim_open_win(s.side, false, { split = "right", win = win })
+  dress()
+  M.fit()
 end
 
 function M.fit()
-  if not open(panes.console) then return end
-  api.nvim_win_set_width(panes.side, math.floor(vim.o.columns * 0.42))
-  M.fit_input()
-  api.nvim_win_set_height(panes.console, math.floor(vim.o.lines * 0.45))
-  follow(panes.session)
+  if open(panes.side) then api.nvim_win_set_width(panes.side, math.floor(vim.o.columns * 0.4)) end
+  if open(panes.console) then
+    M.fit_input()
+    api.nvim_win_set_height(panes.console, math.max(4, math.floor(vim.o.lines * 0.1)))
+    follow(panes.session)
+  end
+  M.draw_side()
+end
+
+local function close(names)
+  local inside = vim.b.studio_pane
+  for _, name in ipairs(names) do
+    if open(panes[name]) then api.nvim_win_close(panes[name], true) end
+    panes[name] = nil
+  end
+  if inside and open(panes.editor) then api.nvim_set_current_win(panes.editor) end
+end
+
+function M.hide_side()
+  drop_plot()
+  close({ "side" })
+end
+
+function M.hide_console()
+  close({ "input", "console" })
   M.draw_side()
 end
 
 function M.hide()
-  local editor = panes.editor
-  for _, name in ipairs({ "input", "console", "side" }) do
-    if open(panes[name]) then api.nvim_win_close(panes[name], true) end
-    panes[name] = nil
-  end
-  if panes.session and panes.session.placed then panes.session.placed:close() panes.session.placed = nil end
-  if open(editor) then api.nvim_set_current_win(editor) end
+  drop_plot()
+  close({ "input", "console", "side" })
 end
 
 function M.focus()
@@ -508,27 +566,30 @@ function M.evict(buf)
   end
 end
 
-function M.is_open() return open(panes.console) end
+function M.is_open() return open(panes.console) or open(panes.side) end
+function M.console_open() return open(panes.console) end
 
-function M.side_bar()
-  local s = panes.session
-  if not s then return "" end
+local function tabs(s)
   local function tab(id, name, label)
-    return ("%%%d@v:lua.StudioTab@%%#%s# %s %%X"):format(id, panes.tab == name and "StudioTab" or "StudioMuted", label)
+    return ("%%%d@v:lua.StudioTab@%%#%s# %s %%X"):format(id, open(panes.side) and panes.tab == name and "StudioTab" or "StudioMuted", label)
   end
-  return tab(1, "plots", #s.plots > 0 and ("Plots %d/%d"):format(s.at, #s.plots) or "Plots") .. tab(2, "variables", "Variables")
+  return tab(1, "plots", #s.plots > 0 and (open(panes.side) and ("Plots %d/%d"):format(s.at, #s.plots) or "Plots " .. #s.plots) or "Plots") .. tab(2, "variables", "Variables")
 end
+function M.side_bar() return panes.session and tabs(panes.session) or "" end
 function M.console_bar()
   local s = panes.session
-  return s and "%#StudioTab# Console %=" .. M.label(s) .. " " or ""
+  return s and "%#StudioTab# Console " .. (open(panes.side) and "" or tabs(s)) .. "%=" .. M.label(s) .. " " or ""
 end
-function _G.StudioTab(id) M.tab(id == 1 and "plots" or "variables") end
+function _G.StudioTab(id)
+  local name = id == 1 and "plots" or "variables"
+  if open(panes.side) then M.tab(name) else M.side(panes.session, name) end
+end
 
 local ticking = assert(vim.uv.new_timer())
 local function status(s, value)
   if value == "busy" and s.status ~= "busy" then
     s.since = vim.uv.hrtime()
-    ticking:start(1000, 1000, vim.schedule_wrap(function()
+    ticking:start(200, 1000, vim.schedule_wrap(function()
       if s.status ~= "busy" then ticking:stop() end
       vim.cmd.redrawstatus({ bang = true })
     end))
@@ -545,8 +606,9 @@ local function add_plot(s, ev)
   else
     table.insert(s.plots, { path = ev.path, figure = ev.figure })
   end
-  s.at, panes.tab = #s.plots, "plots"
+  s.at = #s.plots
   if panes.session == s then M.draw_side() end
+  vim.cmd.redrawstatus({ bang = true })
 end
 
 local on = {}
@@ -595,16 +657,17 @@ function on.input(s, ev)
 end
 on.complete = function(s, ev) s.asks[ev.id](ev) s.asks[ev.id] = nil end
 on.whole = on.complete
+on.suggest = on.complete
 function on.dead(s, ev)
   append(s, vim.split("\27[31m" .. ev.text:gsub("\n", "\n\27[31m"), "\n"))
-  if not M.is_open() then M.show(s) end
+  if not M.console_open() then M.show(s) end
 end
 
 function M.start(s)
   status(s, "starting")
   local rest = ""
   s.job = vim.fn.jobstart({ python, bridge, "kernel", vim.json.encode({
-    lang = s.lang, kernel = s.kernel, python = s.python, cwd = s.cwd, path = s.path, rich = s.rich, width = open(panes.console) and api.nvim_win_get_width(panes.console) - 1 or 90,
+    lang = s.lang, kernel = s.kernel, python = s.python, cwd = s.cwd, path = s.path, rich = s.rich, width = open(panes.console) and api.nvim_win_get_width(panes.console) - 2 or 90,
   }) }, {
     on_stdout = function(_, data)
       data[1] = rest .. data[1]

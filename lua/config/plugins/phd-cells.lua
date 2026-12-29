@@ -388,7 +388,7 @@ local function tidy(ctx, items)
   for _, cell in ipairs(cells()) do
     if ctx.cursor[1] > cell.first and ctx.cursor[1] < cell.last then lang = cell.lang end
   end
-  if not lang then return items end
+  if not lang or lang == "py" or lang == "python" then return items end
   local r = lang == "r"
   local start = line:match(r and "([%w._]*)$" or "([%w_]*)$"):sub(1, 1):lower()
   local loading = r and (line:find("library%([%w._]*$") or line:find("require%([%w._]*$"))
@@ -403,7 +403,7 @@ end
 
 -- Only for the code Otter takes out of notes, not for other R or Python files.
 local function setup_servers()
-  require("otter").setup({})
+  require("otter").setup({ lsp = { diagnostic_update_events = { "InsertLeave", "TextChanged", "BufWritePost" } } })
   local function root(buf, on_dir)
     local name = api.nvim_buf_get_name(buf)
     if name:find(".otter.", 1, true) then on_dir(vim.fs.dirname(name)) end
@@ -412,12 +412,10 @@ local function setup_servers()
     cmd = { "R", "--no-echo", "-e", "languageserver::run()" }, filetypes = { "r" }, root_dir = root,
   })
   vim.lsp.config("phd_python", {
-    cmd = { vim.fs.dirname(vim.g.python3_host_prog) .. "/basedpyright-langserver", "--stdio" },
+    cmd = require("studio.pyrefly").cmd,
     filetypes = { "python" }, root_dir = root,
-    settings = {
-      python = { pythonPath = vim.g.python3_host_prog },
-      basedpyright = { analysis = { autoImportCompletions = false, typeCheckingMode = "off", diagnosticMode = "openFilesOnly" } },
-    },
+    settings = require("studio.pyrefly").settings(vim.g.python3_host_prog),
+    before_init = function(params, config) params.initializationOptions = config.settings.python end,
   })
   vim.lsp.enable({ "phd_r", "phd_python" })
   find_methods()

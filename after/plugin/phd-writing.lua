@@ -125,7 +125,7 @@ for lang, extra in pairs({
 end
 color_code("dark")
 
-local width, font, spacing = 75, "JetBrainsMono-Medium 14", 1.03
+local width, font, spacing = 75, "JetBrainsMono-Medium 15", 1.03
 -- Notion's font, for the title and top bar. The terminal needs a monospace.
 local inter = vim.fn.expand("~/Library/Fonts/Inter-")
 local themes = {
@@ -136,7 +136,7 @@ local themes = {
   },
   light = {
     paper = "#ffffff", text = "#2c2c2b", muted = "#787774", accent = "#6940a5", strong = "#2c2c2b",
-    heading = "#2c2c2b", subheading = "#2c2c2b", link = "#2c2c2b", underline = "#bcbbb8", code = "#f1f0ef", bullet = "#787774",
+    heading = "#2c2c2b", subheading = "#2c2c2b", link = "#6940a5", underline = "#6940a5", code = "#f1f0ef", bullet = "#787774",
     visual = "#d3e5f2", cursor = "#2c2c2b", cursor_text = "#ffffff",
     stroke = 0.08, menu = "#f9f8f7", selection = "#e9e8e6",
   },
@@ -266,7 +266,7 @@ local function terminal_settings()
   local settings = {
     ["Scrollback in Alternate Screen"] = false,
     ["Normal Font"] = font, ["Vertical Spacing"] = spacing,
-    ["Use Non-ASCII Font"] = true, ["Non Ascii Font"] = "MesloLGLDZNFM-Regular 12",
+    ["Use Non-ASCII Font"] = true, ["Non Ascii Font"] = "MesloLGLDZNFM-Regular 13",
     -- Send Cmd+Enter and Cmd+Shift+Enter to Neovim, not iTerm's full screen.
     ["Keyboard Map"] = {
       ["0xd-0x100000"] = { Action = 10, Text = "[13;9u" }, ["0xd-0x120000"] = { Action = 10, Text = "[13;10u" },
@@ -290,8 +290,19 @@ local function profile_command(settings)
   return "SetProfileProperty=" .. table.concat(fields, ";")
 end
 
+-- Call the tab "vault" once a vault file is open. The profile blocks renaming,
+-- so allow it for this session. Restoring the profile restores the title.
+local named = false
+local function name_tab()
+  if not can_style_terminal() then return end
+  local root = tostring(Obsidian.workspace.root)
+  if not named and not vim.startswith(api.nvim_buf_get_name(0), root .. "/") and not vim.startswith(vim.fn.getcwd() .. "/", root .. "/") then return end
+  named = true
+  api.nvim_ui_send("\027]1337;" .. profile_command({ ["Allow Title Setting"] = true, ["Title Components"] = 1 }) .. "\007\027]0;vault\007")
+end
+
 local function terminal(on, leaving)
-  if not can_style_terminal() or (changed == on and not (leaving and styled)) then return end
+  if not can_style_terminal() or (changed == on and not (leaving and (styled or named))) then return end
   -- Neovim answers a terminal color change by resetting 'background', which
   -- drops the colorscheme and every image. This view manages both itself.
   if on then
@@ -328,6 +339,7 @@ local function terminal(on, leaving)
       send("SetProfile=" .. profile)
     end
   end
+  if not leaving then name_tab() end
   styled = not leaving
   styled_cols, styled_rows = vim.o.columns, vim.o.lines
   changed = on
@@ -539,7 +551,7 @@ local function writing_math(win)
         -- from utils.snacks_math after trimming, preserving the baseline.
         "-channel", "A", "-fx", "r==22/255 && g==r && b==r ? 0 : a", "+channel", "-filter", "Box",
       }
-      vim.list_extend(args, inline and { "-resize", ("x%d"):format(h) } or { "-resize", "25%" })
+      vim.list_extend(args, inline and { "-resize", ("x%d"):format(h) } or { "-resize", "27%" })
       return vim.list_extend(args, {
         "-background", "none", "-gravity", inline and "West" or "Center",
         "-extent", ("%%[fx:ceil(w/%f)*%f]x%%[fx:ceil(h/%f)*%f]"):format(w, w, h, h),
@@ -572,7 +584,7 @@ local function writing_math(win)
       .. "\\special{pdf:literal direct 2 Tr " .. theme.stroke .. " w}", 1)
     if inline then
       -- A shorter strut makes inline math match the text's x-height.
-      img.content = img.content:gsub("\\rule%[%-5pt%]{0%.4pt}{17pt}}", "\\rule[-4pt]{0.4pt}{15pt}}\\textstyle ", 1)
+      img.content = img.content:gsub("\\rule%[%-5pt%]{0%.4pt}{17pt}}", "\\rule[-3.5pt]{0.4pt}{13.5pt}}\\textstyle ", 1)
     end
     if input:find("\\mat%A") or input:find("\\diff%A") then
       img.content = img.content:gsub("\\begin{document}", function(begin) return macros .. begin end, 1)
@@ -1055,7 +1067,7 @@ local function near_trees(parser, first, last)
   end)
   return trees
 end
-local function visible(buf, row, line, trees)
+local function visible(buf, row, line, trees, skip)
   local size, hide, over, before, hls = #line, {}, {}, {}, {}
   local function each(first, last, fn) for i = first + 1, math.min(last, size) do fn(i) end end
   local function style(first, last, name)
@@ -1082,7 +1094,7 @@ local function visible(buf, row, line, trees)
   table.sort(marks, function(a, b) return (a[4].priority or 0) < (b[4].priority or 0) end)
   for _, mark in ipairs(marks) do
     local d = mark[4]
-    if d.ns_id ~= flow and not d.invalid then
+    if d.ns_id ~= flow and d.ns_id ~= skip and not d.invalid then
       if d.conceal_lines or d.virt_text_win_col then return end
       local first = mark[2] < row and 0 or mark[3]
       local last = d.end_row and (d.end_row > row and size or d.end_col) or first
@@ -1430,29 +1442,24 @@ local function draw_citations(force)
   for n, line in ipairs(api.nvim_buf_get_lines(buf, first_row - 1, last_row, false)) do
     local i = first_row + n - 1
     if not fenced[i] and (i < from or i > to) then
-      local found, known = find_citations(line), true
-      for _, c in ipairs(found) do
-        if c[3] then
-          if not asked[c[3]] then wanted[c[3]] = true end
-          known = known and labels[c[3]]
-        end
+      -- Markdown and obsidian.nvim hide the brackets. Keep them, so the line
+      -- reads the same while it is edited.
+      local function keep(col, hl)
+        put(want, i - 1, i - 1, col, { end_col = col + 1, conceal = line:sub(col + 1, col + 1), hl_group = hl or "@markup.link.markdown_inline", priority = 5000 })
       end
-      for _, c in ipairs(known and found or {}) do
-        local first, last, label = c[1], c[2], labels[c[3]]
+      for _, c in ipairs(find_citations(line)) do
+        local first, last, key = c[1], c[2], c[3]
         if c.mark then
-          put(want, i - 1, i - 1, first, { end_col = last, conceal = c.mark, hl_group = "WritingCitation", priority = 200 })
+          keep(first)
         else
-          local text = c[4] == "year" and label[2] or c[4] == "cite" and label[1] .. " " .. label[2] or label[1] .. " (" .. label[2] .. ")"
-          -- Draw over the key, hide what is left of it, and add what doesn't fit.
-          local room = last - first
-          local shown = vim.fn.strcharpart(text, 0, room)
-          local over = vim.fn.strcharpart(text, room)
-          local cells = vim.fn.strdisplaywidth(shown)
-          put(want, i - 1, i - 1, first, { virt_text = { { shown, "WritingCitation" } }, virt_text_pos = "overlay", priority = 200 })
-          if cells < room then
-            put(want, i - 1, i - 1, first + cells, { end_col = last, conceal = "", priority = 200 })
-          elseif over ~= "" then
-            put(want, i - 1, i - 1, last, { virt_text = { { over, "WritingCitation" } }, virt_text_pos = "inline", priority = 200 })
+          if not asked[key] then wanted[key] = true end
+          local close = line:sub(1, first):match("%[%[[^%[%]]*$") and line:find("]]", last + 1, true)
+          if close then
+            local open = line:sub(1, first):find("%[%[[^%[%]]*$")
+            keep(open - 1, "Normal")
+            keep(open)
+            keep(close - 1)
+            keep(close, "Normal")
           end
         end
       end
@@ -2216,7 +2223,7 @@ local function export()
     if found and #found.items > 0 then
       local bib = vim.fn.tempname() .. ".json"
       vim.fn.writefile({ vim.json.encode(found.items) }, bib)
-      vim.list_extend(args, { "--citeproc", "--bibliography", bib, "-M", "link-citations=true" })
+      vim.list_extend(args, { "--citeproc", "--bibliography", bib, "-M", "link-citations=true", "--csl", root .. "/templates/numbered.csl" })
       if not ("\n" .. text):find("\n#+ *References *\n?") then
         vim.list_extend(args, { "-M", "reference-section-title=References" })
       end
@@ -2377,6 +2384,7 @@ package.loaded["phd_writing"] = {
   theme = function() return theme end,
   toggle = toggle_theme,
   show_fences = show_fences,
+  trees = near_trees, visible = visible, wrap = wrap,
   look = function(on)
     borrowed = on
     if view then return end
@@ -2469,5 +2477,9 @@ on("VimLeavePre", function()
   terminal(false, true)
 end)
 on("VimSuspend", function() terminal(false, true) end)
-on("VimResume", function() if view or borrowed then terminal(true) end end)
+on("VimResume", function()
+  if view or borrowed then terminal(true) end
+  if named then name_tab() end
+end)
+on({ "VimEnter", "BufEnter", "DirChanged" }, function() if not named then name_tab() end end)
 if vim.v.vim_did_enter == 1 then vim.schedule(sync) end

@@ -2,11 +2,13 @@
 local M = { open = {} }
 local api = vim.api
 local session, code, images = require("studio.session"), require("studio.code"), require("studio.images")
+local flow = require("studio.flow")
 local ids = api.nvim_create_namespace("studio.cells")
 local boxes = api.nvim_create_namespace("studio.boxes")
 local outs = api.nvim_create_namespace("studio.outputs")
 local rule = "<!-- cell -->"
 local rows_shown = 20
+local margin, pad = "   ", "  "
 
 local function bridge(args, stdin)
   local result = vim.system(vim.list_extend({ session.python, session.bridge }, args), { text = true, stdin = stdin }):wait()
@@ -48,7 +50,7 @@ end
 
 local function chunks(line)
   local text, marks = session.plain((line:gsub("\r+$", ""):match("[^\r]*$")))
-  local out, at = { { "  " } }, 0
+  local out, at = {}, 0
   for _, mark in ipairs(marks) do
     table.insert(out, { text:sub(at + 1, mark[1]), "StudioText" })
     table.insert(out, { text:sub(mark[1] + 1, mark[2]), mark[3] })
@@ -65,14 +67,14 @@ local function draw_output(buf, id)
     while #text > 0 and not text[#text]:find("%S") do table.remove(text) end
     for i = 1, math.min(#text, rows_shown) do table.insert(lines, chunks(text[i])) end
     if #text > rows_shown then
-      table.insert(lines, { { ("  … %d more lines · <leader>ro"):format(#text - rows_shown), "StudioMuted" } })
+      table.insert(lines, { { ("… %d more lines · <leader>ro"):format(#text - rows_shown), "StudioMuted" } })
     end
     text = {}
   end
   for _, output in ipairs(cell.outputs or {}) do
     if output.kind == "image" then
       flush()
-      for _, line in ipairs(output.rows or {}) do table.insert(lines, vim.list_extend({ { "  " } }, line)) end
+      for _, line in ipairs(output.rows or {}) do table.insert(lines, vim.list_extend({}, line)) end
     elseif output.text ~= "" then
       if output.stream and #text > 0 and text.stream then
         local more = vim.split(output.text, "\n")
@@ -85,7 +87,9 @@ local function draw_output(buf, id)
     end
   end
   flush()
-  if #lines > 0 then table.insert(lines, { { " " } }) end
+  local failed = vim.iter(cell.outputs or {}):any(function(output) return output.kind == "error" end)
+  for _, line in ipairs(lines) do table.insert(line, 1, { margin .. "▎ ", failed and "StudioRed" or "StudioHint" }) end
+  if #lines > 0 then table.insert(lines, 1, { { " " } }) end
   cell.lines = lines
   M.decorate(buf)
 end
@@ -115,11 +119,90 @@ function M.refit(buf)
     end
     show_images(buf, id)
   end
+  M.draw_titles(buf)
+  flow.draw(buf, nb)
 end
 
 local function drop(cell)
   for _, output in ipairs(cell.outputs or {}) do if output.placed then output.placed:close() end end
   cell.outputs = {}
+end
+
+-- Headings in the vault title's font, each level a different size. The text
+-- itself comes back on the cursor's line.
+local titles = api.nvim_create_namespace("studio.titles")
+local levels = { { size = 2.1, rows = 2 }, { size = 1.65, rows = 2 }, { size = 1.25, rows = 1 } }
+local drawn = {}
+local font = vim.fn.expand("~/Library/Fonts/Inter-Bold.ttf")
+
+local function title_image(text, level)
+  text = text:gsub("[`*]", ""):gsub("%[(.-)%]%(.-%)", "%1")
+  if text:find("[%c\\$@]") or text:gsub("\226\128.", ""):find("[\208-\255]") or not Snacks.image.terminal.env().placeholders then return end
+  local theme, cell = require("phd_writing").theme(), Snacks.image.terminal.size()
+  local w, h = cell.cell_width * 2, cell.cell_height * 2
+  local points = ("%.1f"):format(16 * level.size * w / 9.6)
+  local key = table.concat({ text, points, w, h, theme.paper, theme.text }, "\n")
+  if drawn[key] then return drawn[key] end
+  local title = {}
+  drawn[key] = title
+  local cache = vim.fn.stdpath("cache") .. "/phd-writing"
+  local file = cache .. "/" .. vim.fn.sha256("title" .. key) .. ".png"
+  local function place()
+    title.width = math.floor(Snacks.image.util.dim(file).width / w + 0.5)
+    title.image = images.place(file, title.width, level.rows, function(rows)
+      title.rows = rows
+      vim.schedule(function() for buf in pairs(M.open) do M.draw_titles(buf) end end)
+    end, nil, true)
+  end
+  if vim.uv.fs_stat(file) then
+    place()
+    return title
+  end
+  vim.fn.mkdir(cache, "p", 448)
+  local temp = file .. "." .. vim.uv.hrtime() .. ".png"
+  vim.system({
+    "magick", "-background", theme.paper, "-fill", theme.text, "-font", font, "-pointsize", points, "-kerning", tostring(-points / 60),
+    "label:" .. text:gsub("%%", "%%%%"), "-gravity", "West", "-extent", ("%%[fx:ceil(w/%f)*%f]x%d"):format(w, w, math.floor(h * level.rows + 0.5)), "-depth", "8", temp,
+  }, {}, vim.schedule_wrap(function(result)
+    if result.code == 0 and vim.uv.fs_rename(temp, file) then place() end
+  end))
+  return title
+end
+
+function M.draw_titles(buf)
+  local win = vim.fn.bufwinid(buf)
+  if win < 0 then return end
+  local width, cursor = api.nvim_win_get_width(win) - #margin - #pad, api.nvim_win_get_cursor(win)[1]
+  api.nvim_buf_clear_namespace(buf, titles, 0, -1)
+  for _, head in ipairs(M.open[buf].heads) do
+    local level, row, above, below = levels[head.level], head.row - 1, {}, {}
+    if head.level == 2 and head.divider then
+      -- Widen the line between the cells instead of adding a second one.
+      api.nvim_buf_set_extmark(buf, titles, head.divider - 1, 0, { virt_text = { { ("─"):rep(width), "StudioRule" } }, virt_text_pos = "overlay", priority = 5000 })
+      above = { { { " " } } }
+    elseif head.level == 2 then above = { { { ("─"):rep(width), "StudioRule" } }, { { " " } } } elseif head.level == 3 then above = { { { " " } } } end
+    local title = level and title_image(head.text, level)
+    local shown = title and title.rows and title.width <= width
+    if shown and level.rows == 2 then below = { head.row == cursor and { { " " } } or title.rows[2] } end
+    if head.level == 2 then table.insert(below, { { "━━━━", "StudioAccent" } }) end
+    if shown and head.row ~= cursor then
+      api.nvim_buf_set_extmark(buf, titles, row, 0, { end_col = head.length, conceal = "", priority = 5000 })
+      api.nvim_buf_set_extmark(buf, titles, row, 0, { virt_text = title.rows[1], virt_text_pos = "overlay", priority = 5000 })
+    end
+    if #above > 0 and row > 0 then api.nvim_buf_set_extmark(buf, titles, row, 0, { virt_lines = above, virt_lines_above = true }) end
+    if #below > 0 then api.nvim_buf_set_extmark(buf, titles, row, 0, { virt_lines = below }) end
+  end
+end
+
+-- Redraw only when the cursor enters or leaves a heading.
+function M.moved(buf)
+  local nb, row, on = M.open[buf], api.nvim_win_get_cursor(0)[1], nil
+  for _, head in ipairs(nb.heads) do if head.row == row then on = row end end
+  if on ~= nb.on then
+    nb.on = on
+    M.draw_titles(buf)
+  end
+  flow.moved(buf, nb)
 end
 
 -- Marks follow each code cell's fence, so its output moves along with it.
@@ -143,33 +226,63 @@ function M.decorate(buf)
       local fence, sign = api.nvim_buf_get_lines(buf, cell.row - 1, cell.row, false)[1], known.sign or ""
       local label = cell.type == "raw" and "raw" or known.count and ("[%d]"):format(known.count) or known.running and "[*]" or "[ ]"
       api.nvim_buf_set_extmark(buf, boxes, cell.row - 1, 0, { end_col = #fence, conceal = "" })
-      api.nvim_buf_set_extmark(buf, boxes, cell.row - 1, 0, { virt_text = { { label .. " ", "StudioMuted" }, { sign, known.hl or "StudioMuted" } }, virt_text_pos = "right_align", hl_mode = "combine" })
+      api.nvim_buf_set_extmark(buf, boxes, cell.row - 1, 0, { virt_text = { { label .. " ", "StudioMuted" }, { sign .. pad, known.hl or "StudioMuted" } }, virt_text_pos = "right_align", hl_mode = "combine" })
       api.nvim_buf_set_extmark(buf, boxes, cell.close - 1, 0, { end_col = #fence:match("^`+"), conceal = "" })
       for row = cell.row, cell.close do inside[row] = true api.nvim_buf_set_extmark(buf, boxes, row - 1, 0, { line_hl_group = "StudioCode", priority = 10 }) end
       local at = api.nvim_buf_get_extmark_by_id(buf, outs, id, {})
       if known.lines and (known.drawn ~= known.lines or at[1] ~= cell.close - 1) then
-        api.nvim_buf_set_extmark(buf, outs, cell.close - 1, 0, { id = id, virt_lines = known.lines })
+        api.nvim_buf_set_extmark(buf, outs, cell.close - 1, 0, { id = id, virt_lines = known.lines, virt_lines_leftcol = true })
         known.drawn = known.lines
       end
     end
   end
+  nb.inside = inside
   for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, outs, 0, -1, {})) do
     if not seen[mark[1]] then
       api.nvim_buf_del_extmark(buf, outs, mark[1])
       nb.cells[mark[1]].drawn = nil
     end
   end
+  nb.heads, nb.quoted = {}, {}
+  local open, divider
   for row, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    -- Show sample output in the text the way real output looks.
+    local fence = not inside[row] and line:match("^(```+)")
+    if fence or open then
+      nb.quoted[row] = true
+      if fence and (not open or line == open) then
+        open = not open and fence or nil
+        api.nvim_buf_set_extmark(buf, boxes, row - 1, 0, { end_col = #line, conceal = "" })
+      else
+        nb.quoted[row] = "bar"
+        api.nvim_buf_set_extmark(buf, boxes, row - 1, 0, { end_col = #line, hl_group = "StudioText", priority = 200 })
+      end
+    end
     -- Hide the #s of a heading, except on the cursor's line.
     local hashes = line:match("^#+%s+")
-    if hashes and not inside[row] then
+    if hashes and not inside[row] and not nb.quoted[row] then
+      local text = vim.trim(line:sub(#hashes + 1))
+      if text ~= "" then table.insert(nb.heads, { divider = divider, row = row, level = #vim.trim(hashes), text = text, length = #line }) end
       api.nvim_buf_set_extmark(buf, boxes, row - 1, 0, { end_col = #hashes, conceal = "" })
       api.nvim_buf_set_extmark(buf, boxes, row - 1, #hashes, { end_col = #line, hl_group = "StudioTab", priority = 200 })
     end
     if line == rule then
+      divider = row
       api.nvim_buf_set_extmark(buf, boxes, row - 1, 0, { virt_text = { { ("─"):rep(#rule), "StudioRule" } }, virt_text_pos = "overlay" })
+    elseif line ~= "" then
+      divider = nil
     end
   end
+  M.draw_titles(buf)
+  flow.draw(buf, nb)
+end
+
+-- The left margin. Cells reach into it, so code lines up with the text.
+function M.margin()
+  local nb = M.open[api.nvim_get_current_buf()]
+  local inside = nb and nb.inside and nb.inside[vim.v.lnum] and vim.v.virtnum >= 0
+  if nb and nb.quoted and nb.quoted[vim.v.lnum] == "bar" and vim.v.virtnum >= 0 then return margin .. "%#StudioHint#▎ " end
+  return margin .. (inside and "%#StudioCode#" or "") .. pad
 end
 
 -- The mark of the code cell whose fence is on this row.
@@ -272,19 +385,24 @@ end
 function M.run(buf, s, cell)
   local id = find(buf, cell.fence)
   local known = M.open[buf].cells[id]
-  drop(known)
-  known.count, known.running, known.sign, known.hl, known.ran, known.lines = nil, true, "…", "StudioMuted", true, {}
+  -- The old output stays until there is something to put in its place.
+  known.turn = (known.turn or 0) + 1
+  local turn, finished, since = known.turn, false, nil
   vim.bo[buf].modified = true
-  M.decorate(buf)
-  local since
+  vim.defer_fn(function()
+    if finished or known.turn ~= turn or not M.open[buf] or not M.open[buf].cells[id] then return end
+    known.count, known.running, known.sign, known.hl = nil, true, "…", "StudioMuted"
+    M.decorate(buf)
+  end, 200)
   local source = table.concat(api.nvim_buf_get_lines(buf, cell.first - 1, cell.last, false), "\n")
   session.run(s, source, { echo = false, keep = false, on = function(ev)
     if not M.open[buf] or not M.open[buf].cells[id] then return end
     if ev.ev == "begin" then
-      since = vim.uv.hrtime()
+      since, known.clear = vim.uv.hrtime(), true
     elseif ev.ev == "clear" then
       known.clear = true
     elseif ev.ev == "output" then
+      known.ran = true
       if known.clear then drop(known) known.clear = nil end
       if ev.update then
         local last = table.remove(known.outputs)
@@ -294,6 +412,7 @@ function M.run(buf, s, cell)
       show_images(buf, id)
       draw_output(buf, id)
     elseif ev.ev == "done" then
+      finished, known.ran = true, true
       if known.clear then drop(known) known.clear = nil draw_output(buf, id) end
       local seconds = since and (vim.uv.hrtime() - since) / 1e9 or 0
       local time = seconds >= 0.1 and (seconds < 60 and (" %.1fs"):format(seconds) or (" %dm %ds"):format(seconds / 60, seconds % 60)) or ""

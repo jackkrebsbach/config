@@ -5,7 +5,12 @@ return {
     enabled = true,
     init = function()
       vim.g.vimtex_view_method = "skim"
+      vim.g.vimtex_view_automatic = 0
       vim.g.vimtex_compiler_method = "latexmk"
+      vim.g.vimtex_compiler_latexmk = { options = { "-verbose", "-file-line-error", "-synctex=1", "-interaction=nonstopmode", "-e '$sleep_time = 0.2'" } }
+      vim.g.vimtex_compiler_silent = 1
+      vim.g.vimtex_quickfix_mode = 0
+      vim.env.max_print_line = "1000"
       vim.g.vimtex_complete_close_braces = 1
 
       function ToggleCompiler()
@@ -33,7 +38,7 @@ return {
       -- tectonic does not produce, so real errors get dropped from the
       -- quickfix. pplatex understands tectonic's traditional log format.
       -- (Requires `pplatex` on PATH; installed to ~/.local/bin.)
-      vim.g.vimtex_quickfix_method = 'pplatex'
+      if vim.fn.executable('pplatex') == 1 then vim.g.vimtex_quickfix_method = 'pplatex' end
       -- Only pop the quickfix list open when there are real errors, not
       -- for warning-only builds.
       vim.g.vimtex_quickfix_open_on_warning = 0

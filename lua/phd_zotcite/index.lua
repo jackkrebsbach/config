@@ -16,12 +16,29 @@ end
 local zot = require("zotcite.zotero")
 assert(zot.init(), "Zotcite could not load the Zotero library")
 
+-- WSciML / Members / Krebsbach. Search covers it and its subcollections.
+-- Citations already in notes still resolve against the whole library.
+local group, collection = 269602, "7USLA5Z5"
+local target
+local function scope()
+  local sql = ("WITH RECURSIVE t(id) AS (SELECT collectionID FROM collections JOIN groups USING(libraryID)"
+    .. " WHERE groupID=%d AND key='%s' UNION SELECT c.collectionID FROM collections c JOIN t ON c.parentCollectionID=t.id)"
+    .. " SELECT t.id, coalesce(items.key,'') FROM t LEFT JOIN collectionItems ON collectionID=t.id LEFT JOIN items USING(itemID)"):format(group, collection)
+  local result = vim.system({ "sqlite3", "-readonly", opts.tmpdir .. "/copy_of_zotero.sqlite", sql }, { text = true }):wait()
+  assert(result.code == 0 and result.stdout ~= "", "Cannot find the Krebsbach collection in Zotero")
+  local mine = {}
+  target = result.stdout:match("^%d+")
+  for key in result.stdout:gmatch("|(%w+)") do mine[key] = true end
+  return mine
+end
+
 local keys, records, generation = {}, {}, nil
 local function refresh()
   local db = opts.zotero_sqlite_path
   local stamp = math.max(vim.fn.getftime(db), vim.fn.getftime(db .. "-wal"), vim.fn.getftime(db .. "-shm"))
   if generation == stamp then return end
   local refs = zot.get_match("", "")
+  local mine = scope()
   keys, records = {}, {}
   for _, ref in ipairs(refs) do
     -- Ignore Zotcite's temporary fallback guesses for items without BBT keys.
@@ -36,7 +53,8 @@ local function refresh()
   -- Normalize once. Zotcite returns author surnames as a comma-separated
   -- string, including coauthors who aren't part of the citation key.
   for id, ref in pairs(keys) do
-    if ref then
+    if ref and mine[ref.zotkey] then
+      ref.mine = true
       records[#records + 1] = { id, ref.alastnm:lower(), ref.title:lower(), ref }
     end
   end
@@ -77,6 +95,15 @@ local function library(ref)
   local path = vim.trim(result.stdout or "")
   assert(result.code == 0 and (path == "library" or path:match("^groups/%d+$")), "Cannot resolve the Zotero library")
   return path .. "/items/"
+end
+
+-- Zotero's web reader wants the group's or user's name in the address too.
+local function web(ref, attachment)
+  local sql = "SELECT CASE WHEN groupID IS NULL THEN (SELECT value FROM settings WHERE setting='account' AND key='username')"
+    .. " ELSE 'groups/' || groupID || '/' || name END FROM items LEFT JOIN groups USING(libraryID) WHERE items.key='" .. ref.zotkey .. "'"
+  local result = vim.system({ "sqlite3", "-readonly", opts.tmpdir .. "/copy_of_zotero.sqlite", sql }, { text = true }):wait()
+  local owner = vim.trim(result.stdout):lower():gsub("[^%w/_-]+", "_")
+  return ("https://www.zotero.org/%s/items/%s/attachment/%s/reader"):format(owner, ref.zotkey, attachment)
 end
 
 -- Pandoc reads CSL JSON, which keeps Zotero's own <i> and <sub> in titles.
@@ -153,8 +180,34 @@ local function labels(wanted)
   return found
 end
 
+local function list()
+  return vim.tbl_map(function(record)
+    local ref = record[4]
+    return {
+      key = ref.citationKey, title = ref.title, authors = ref.alastnm, label = labels(ref.citationKey)[ref.citationKey],
+      abstract = ref.abstractNote, venue = ref.publicationTitle or ref.proceedingsTitle or ref.repository or ref.publisher,
+    }
+  end, records)
+end
+
+-- A paper already in the library, preferring the Krebsbach copy.
+local function find(doi)
+  local found
+  doi = doi:lower()
+  local arxiv = doi:match("^10%.48550/arxiv%.(.+)")
+  for _, ref in pairs(keys) do
+    if ref and (not found or ref.mine) then
+      local same = ref.DOI and vim.trim(ref.DOI):lower():gsub("^https?://[%w.]*doi%.org/", "") == doi
+      if same or arxiv and ((ref.url or "") .. " " .. (ref.archiveID or "")):find(arxiv, 1, true) then found = ref end
+    end
+  end
+  return { target = target, key = found and found.citationKey, mine = found and found.mine }
+end
+
 local function handle(req)
   refresh()
+  if req.action == "list" then return list() end
+  if req.action == "find" then return find(req.key) end
   if req.action == "search" then return search(req.key) end
   if req.action == "labels" then return labels(req.key) end
   if req.action == "bibliography" then return bibliography(req.key) end
@@ -167,7 +220,7 @@ local function handle(req)
     return lines
   end
   if req.action == "paper" then
-    return { title = ref.title, uri = "zotero://select/" .. library(ref) .. ref.zotkey }
+    return { title = ref.title, abstract = ref.abstractNote, label = table.concat(labels(req.key)[req.key], " "), uri = "zotero://select/" .. library(ref) .. ref.zotkey }
   end
   local files, err = zot.get_attachment(req.key)
   if not files then return nil, err end
@@ -175,7 +228,7 @@ local function handle(req)
   for _, file in ipairs(files) do
     if file.path:lower():match("%.pdf$") then
       local path = file.path:gsub("^storage:", function() return vim.fn.expand("~/Zotero/storage/") .. file.key .. "/" end)
-      pdfs[#pdfs + 1] = { name = vim.fs.basename(path), path = path }
+      pdfs[#pdfs + 1] = { name = vim.fs.basename(path), path = path, web = web(ref, file.key) }
     end
   end
   if #pdfs == 0 then return nil, "No PDF attachment on this paper." end

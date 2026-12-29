@@ -10,6 +10,7 @@ return {
     opts = {
       keymap = {
         preset = 'default',
+        ["<CR>"] = { function(cmp) if vim.bo.filetype ~= "studio_input" and require("studio.match").python(0) then return cmp.select_and_accept() end end, 'fallback' },
         ["<Tab>"] = { 'select_and_accept', 'fallback' },
         ['<C-space>'] = { function(cmp) cmp.show({ providers = { 'snippets' } }) end },
       },
