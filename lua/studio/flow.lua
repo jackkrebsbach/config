@@ -39,7 +39,7 @@ function M.draw(buf, nb)
   local old = nb.flow or {}
   if old.cols ~= cols then old = { cols = cols, laid = {} } end
   local laid_out, hidden = {}, {}
-  nb.flow = { cols = cols, laid = laid_out, hidden = hidden, rows = {}, cursor = cursor, inserting = inserting, held = old.held }
+  nb.flow = { cols = cols, laid = laid_out, hidden = hidden, rows = {}, drawn = {}, cursor = cursor, inserting = inserting, held = old.held }
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 
   local function blank(row) return lines[row] == "" and not hidden[row] and not (inserting and row == cursor) end
@@ -52,7 +52,7 @@ function M.draw(buf, nb)
       local known = old.laid[key]
       if known == nil and not editing then
         local height = api.nvim_win_text_height(win, { start_row = row - 1, end_row = row - 1 })
-        local rows, indent = height.all - height.fill, vim.fn.strdisplaywidth(line:match("^%s*"))
+        local rows, indent = height.all - height.fill, writing.hang(line)
         if not trees then
           local parser = vim.treesitter.get_parser(buf, "markdown")
           parser:parse(true)
@@ -78,6 +78,7 @@ function M.draw(buf, nb)
         if up then hidden[row - 1] = true end
         if known and row ~= cursor then
           local shift = up and #known.text < #known.starts and 1 or 0
+          nb.flow.drawn[row] = { known.text, known.indent, shift }
           for i, col in ipairs(known.starts) do
             draw_row(buf, row, col, known.text[i - shift] or {}, cols - (i > 1 and known.indent or 0))
           end
@@ -97,7 +98,7 @@ function M.moved(buf, nb)
   if mode == "n" and flow.hidden[row] and row ~= flow.cursor then
     local by, last = row > flow.cursor and 1 or -1, api.nvim_buf_line_count(buf)
     while flow.hidden[row] and row + by >= 1 and row + by <= last do row = row + by end
-    vim.cmd("normal! " .. row .. "G")
+    vim.cmd("keepjumps normal! " .. row .. "G")
   end
   local inserting = mode:find("^[iR]") ~= nil
   if (flow.rows[row] or flow.rows[flow.cursor] or flow.hidden[row]) and (row ~= flow.cursor or inserting ~= flow.inserting) then

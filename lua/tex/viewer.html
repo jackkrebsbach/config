@@ -3,9 +3,11 @@
 <title>PDF</title>
 <style>
   html { background: #1c1c1c; }
-  body { margin: 0; padding: 22px 0; display: flex; flex-direction: column; align-items: safe center; gap: 16px; }
-  .page { position: relative; flex: none; background: white; }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  body { margin: 0; }
+  main { width: max-content; min-width: 100%; display: flex; flex-direction: column; align-items: center; transform-origin: 0 0; will-change: transform; }
+  .page { position: relative; flex: none; background: white; overflow: clip; will-change: transform; content-visibility: auto; }
+  canvas { position: absolute; will-change: transform; }
+  .over { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
   .textLayer {
     position: absolute; inset: 0; overflow: clip; line-height: 1; transform-origin: 0 0; text-align: initial;
     -webkit-text-size-adjust: none; --min-font-size: 1;
@@ -21,52 +23,114 @@
   a { position: absolute; }
   .mark { position: absolute; background: #b39afa; opacity: .35; border-radius: 3px; transition: opacity 1.1s ease .5s; pointer-events: none; }
 </style>
+<main></main>
 <script type="module">
 import * as pdfjs from "./pdfjs/build/pdf.mjs";
 pdfjs.GlobalWorkerOptions.workerSrc = "./pdfjs/build/pdf.worker.mjs";
 const WARM = true, worker = new pdfjs.PDFWorker();
 const seen = (page) => { const b = page.div.getBoundingClientRect(); return b.bottom > 0 && b.top < innerHeight; };
-let doc, pages = [], zoom = 1, turn = 0, pending;
+const main = document.querySelector("main"), most = 8e6;
+let doc, pages = [], drawn = [], zoom = 1, turn = 0, pending, paper, start, telling;
 const say = (event) => fetch("say", { method: "POST", body: JSON.stringify(event) });
 const near = (page) => {
   const box = page.div.getBoundingClientRect();
   return box.bottom > -innerHeight && box.top < 2 * innerHeight;
 };
 
+// The spot on the paper that is in the middle of the pane, a third of the way down.
 function place() {
-  const middle = innerHeight / 3;
-  const page = pages.find((p) => p.div.getBoundingClientRect().bottom > middle) ?? pages.at(-1);
-  if (!page) return () => {};
-  const box = page.div.getBoundingClientRect(), at = (middle - box.top) / box.height;
-  const across = (innerWidth / 2 - box.left) / box.width;
-  return () => {
-    const now = page.div.isConnected ? page.div.getBoundingClientRect() : pages.at(-1).div.getBoundingClientRect();
-    scrollBy(now.left + across * now.width - innerWidth / 2, now.top + at * now.height - middle);
-  };
+  settle();
+  const middle = innerHeight / 3, found = pages.findIndex((p) => p.div.getBoundingClientRect().bottom > middle);
+  const page = found < 0 ? pages.length - 1 : found, box = pages[page].div.getBoundingClientRect();
+  return { page, down: (middle - box.top) / box.height, across: (innerWidth / 2 - box.left) / box.width, zoom };
+}
+function go({ page, down, across }) {
+  const box = (pages[page] ?? pages.at(-1)).div.getBoundingClientRect();
+  scrollBy(box.left + across * box.width - innerWidth / 2, box.top + down * box.height - innerHeight / 3);
 }
 
 function layout() {
   const width = (document.documentElement.clientWidth - 44) * zoom;
+  main.style.padding = 22 * zoom + "px 0";
+  main.style.gap = 16 * zoom + "px";
   for (const p of pages) {
     p.scale = width / p.size.width;
     p.div.style.width = width + "px";
     p.div.style.height = p.size.height * p.scale + "px";
-    p.div.style.setProperty("--total-scale-factor", p.scale);
+    if (p.over) p.over.style.transform = `scale(${p.scale / p.over.scale})`;
   }
 }
 
+// An image of part of a page, `scale` pixels to the point.
+async function paint(p, kind, scale, [x, y, w, h]) {
+  const canvas = document.createElement("canvas"), { width, height } = p.size;
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  canvas.style = `left:${x / width * 100}%;top:${y / height * 100}%;width:${w / width * 100}%;height:${h / height * 100}%`;
+  p.tasks[kind]?.cancel();
+  const task = p.tasks[kind] = p.page.render({ canvas, viewport: p.page.getViewport({ scale }), transform: [1, 0, 0, 1, -x * scale, -y * scale] });
+  try { await task.promise; } catch (error) {
+    if (error.name !== "RenderingCancelledException") throw error;
+    return;
+  }
+  return canvas;
+}
+
+// The part of a page in view, in points, with some room around it.
+function inView(p, room) {
+  const box = p.div.getBoundingClientRect(), { width, height } = p.size;
+  const x = Math.max(0, (-box.left - room * innerWidth) / p.scale), y = Math.max(0, (-box.top - room * innerHeight) / p.scale);
+  return [x, y, Math.min(width, ((1 + room) * innerWidth - box.left) / p.scale) - x, Math.min(height, ((1 + room) * innerHeight - box.top) / p.scale) - y];
+}
+
 async function draw(p) {
-  const key = p.version + " " + p.scale;
-  if (p.key === key) return;
-  p.key = key;
-  const viewport = p.page.getViewport({ scale: p.scale });
-  const canvas = document.createElement("canvas"), sharp = devicePixelRatio;
-  canvas.width = Math.round(viewport.width * sharp);
-  canvas.height = Math.round(viewport.height * sharp);
-  p.task?.cancel();
-  p.task = p.page.render({ canvas, viewport, transform: [sharp, 0, 0, sharp, 0, 0] });
-  try { await p.task.promise; } catch (error) { if (error.name === "RenderingCancelledException") return; throw error; }
-  const layer = document.createElement("div");
+  const { width, height } = p.size, full = p.scale * devicePixelRatio, scale = Math.min(full, Math.sqrt(most / (width * height)));
+  const key = p.version + " " + scale, sharp = p.version + " " + full, jobs = [];
+  if (p.key !== key) {
+    p.key = key;
+    jobs.push(paint(p, "whole", scale, [0, 0, width, height]).then((canvas) => {
+      if (!canvas && p.key === key) p.key = null;
+      return canvas && p.key === key && ["whole", canvas];
+    }));
+  }
+  // Zoomed in far, only what is in view gets every pixel.
+  if (full > scale) {
+    const [x, y, w, h] = inView(p, 0.2), [a, b, c, d] = p.area ?? [0, 0, 0, 0];
+    if (w > 0 && h > 0 && (p.sharp !== sharp || x < a - 1 || y < b - 1 || x + w > a + c + 1 || y + h > b + d + 1)) {
+      const [l, u, r, o] = inView(p, 0.5), snap = (value) => Math.floor(value * full) / full, area = p.area = [snap(l), snap(u), snap(r), snap(o)];
+      p.sharp = sharp;
+      jobs.push(paint(p, "part", full, area).then((canvas) => {
+        if (!canvas && p.area === area) p.area = null;
+        return canvas && p.area === area && ["part", canvas];
+      }));
+    }
+  }
+  if (!jobs.length) return;
+  for (const [kind, canvas] of (await Promise.all(jobs)).filter(Boolean)) {
+    p[kind]?.remove();
+    p[kind] = canvas;
+    kind === "whole" ? p.div.prepend(canvas) : p.whole ? p.whole.after(canvas) : p.div.prepend(canvas);
+  }
+  if (full <= scale && p.part && p.key === key) blur(p);
+  forget(p);
+  if (p.over?.version !== p.version) await cover(p);
+}
+
+function blur(p) {
+  p.tasks.part?.cancel();
+  p.part?.remove();
+  p.part = p.area = null;
+}
+
+// The text to select and the links, laid out once and stretched with the page.
+async function cover(p) {
+  const over = document.createElement("div"), layer = document.createElement("div"), viewport = p.page.getViewport({ scale: p.scale });
+  if (p.covering === p.version) return;
+  p.covering = over.version = p.version;
+  over.scale = p.scale;
+  over.className = "over";
+  over.style = `width:${viewport.width}px;height:${viewport.height}px`;
+  over.style.setProperty("--total-scale-factor", p.scale);
   layer.className = "textLayer";
   await new pdfjs.TextLayer({ textContentSource: p.page.streamTextContent(), container: layer, viewport }).render();
   const links = (await p.page.getAnnotations()).filter((a) => a.subtype === "Link" && (a.dest || a.url)).map((a) => {
@@ -76,10 +140,36 @@ async function draw(p) {
     link.onclick = (event) => { event.preventDefault(); a.url ? say({ open: a.url }) : follow(a.dest); };
     return link;
   });
-  if (p.key === key) p.div.replaceChildren(canvas, layer, ...links);
+  if (p.version !== over.version || !p.whole) return;
+  over.append(layer, ...links);
+  over.style.transform = `scale(${p.scale / over.scale})`;
+  p.over?.remove();
+  p.over = over;
+  p.div.append(over);
 }
 
-const drawNear = () => Promise.all(pages.filter(near).map(draw));
+// Page images are large: keep the last few, not the whole paper.
+function forget(latest) {
+  drawn = [...drawn.filter((p) => p !== latest && p.div.isConnected), latest];
+  let size = drawn.reduce((n, p) => n + (p.whole ? p.whole.width * p.whole.height : 0), 0);
+  while (size > 80e6 && !near(drawn[0])) {
+    const p = drawn.shift();
+    if (p.whole) size -= p.whole.width * p.whole.height;
+    blur(p);
+    p.div.replaceChildren();
+    p.key = p.whole = p.over = p.covering = null;
+  }
+}
+
+async function drawNear() {
+  if (grip) return;
+  clearTimeout(telling);
+  telling = setTimeout(() => { if (pages.length && !start) say({ at: { paper, ...place() } }); }, 250);
+  for (const p of pages) if (!near(p)) { p.tasks.whole?.cancel(); if (p.part || p.area) blur(p); }
+  if (getSelection().isCollapsed) for (const p of pages) if (p.over && near(p) !== p.over.isConnected) near(p) ? p.div.append(p.over) : p.over.remove();
+  await Promise.all(pages.filter(seen).map(draw));
+  await Promise.all(pages.filter(near).map(draw));
+}
 
 async function follow(dest) {
   if (typeof dest === "string") dest = await doc.getDestination(dest);
@@ -93,20 +183,22 @@ async function load() {
   const next = await pdfjs.getDocument({ url: "pdf?" + mine, cMapUrl: "./pdfjs/web/cmaps/", standardFontDataUrl: "./pdfjs/web/standard_fonts/", wasmUrl: "./pdfjs/web/wasm/", iccUrl: "./pdfjs/web/iccs/", ...(WARM ? { worker } : {}) }).promise; tick();
   const found = await Promise.all(Array.from({ length: next.numPages }, (_, i) => next.getPage(i + 1)));
   tick(); if (mine !== turn) return next.destroy();
-  const back = place(), old = doc;
+  const old = doc, back = start ?? (old && place());
   doc = next;
   found.forEach((page, i) => {
     if (!pages[i]) {
-      pages[i] = { div: document.createElement("div") };
+      pages[i] = { div: document.createElement("div"), tasks: {} };
       pages[i].div.className = "page";
-      document.body.append(pages[i].div);
+      main.append(pages[i].div);
     }
     const { width, height } = page.getViewport({ scale: 1 });
     Object.assign(pages[i], { page, size: { width, height }, version: mine });
   });
   for (const p of pages.splice(found.length)) p.div.remove();
+  zoom = back?.zoom ?? zoom;
   layout();
-  if (old) back();
+  if (back?.page >= 0) go(back); else if (back) scrollTo(0, 0);
+  start = null;
   await Promise.all(pages.filter(seen).map(draw)); tick();
   say({ drawn: true, t: T.slice(1).map((x, i) => Math.round(x - T[i])).join("/") });
   await drawNear();
@@ -114,52 +206,108 @@ async function load() {
   if (pending) show(pending);
 }
 
-// A page's letters in reading order, and which piece of text each belongs to.
+// Letters as they are compared: without case, accents, ligatures or punctuation.
+const plain = (text) => text.normalize("NFKD").toLowerCase().replace(/∆/g, "δ").replace(/ς/g, "σ").replace(/[^a-z0-9α-ω∂∇∞]/g, "");
+
+// A page's letters in reading order, and the piece of text each one belongs to.
 async function letters(p) {
   if (p.read === p.version) return p;
-  const { items } = await p.page.getTextContent();
+  const version = p.version, { items } = await p.page.getTextContent();
   p.text = ""; p.from = []; p.items = items;
   items.forEach((item, i) => {
-    const part = (item.str ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const part = plain(item.str ?? "");
     for (let n = 0; n < part.length; n++) p.from.push([i, n / part.length]);
     p.text += part;
   });
-  p.read = p.version;
+  p.read = version;
   return p;
 }
 
-async function findWords({ text, at }, spot) {
-  const all = await Promise.all(pages.map(letters));
-  for (const size of [60, 40, 28, 20, 14, 10, 6]) {
-    if (size > text.length) continue;
-    for (let from = Math.max(0, at - size + 1); from <= Math.min(at, text.length - size); from += Math.max(1, Math.floor(size / 5))) {
-      const part = text.slice(from, from + size);
-      let best;
-      all.forEach((p, i) => {
-        for (let hit = p.text.indexOf(part); hit >= 0; hit = p.text.indexOf(part, hit + 1)) {
-          const item = p.items[p.from[hit + at - from][0]], [, , , , x, y] = item.transform;
-          const [left, base] = p.page.getViewport({ scale: 1 }).convertToViewportPoint(x, y);
-          const far = spot.page ? Math.abs((i - spot.page + 1) * p.size.height + base - spot.y) : i * p.size.height + base;
-          if ((size >= 14 || (spot.page && far < 90)) && (!best || far < best.far)) best = { far, page: i + 1, x: left, y: base + item.height * 0.25, width: item.width, height: item.height * 1.15 };
-        }
-      });
-      if (best) return best;
+// Line two texts up, and find the place in `page` that goes with letter `at` of
+// `text`. `cost` is how much it takes to believe each place.
+function align(text, at, page, cost) {
+  const run = (a, b) => {
+    const size = b.length;
+    let row = new Int32Array(size + 1), next = new Int32Array(size + 1);
+    for (let i = 0; i < a.length; i++) {
+      const letter = a[i], above = row, now = next;
+      let left = 0;
+      for (let j = 1; j <= size; j++) {
+        let best = letter === b[j - 1] ? above[j - 1] + 2 : above[j - 1] - 2;
+        if (above[j] > best) best = above[j] - 1;
+        if (left > best) best = left - 1;
+        left = now[j] = best > 0 ? best : 0;
+      }
+      row = now; next = above;
+    }
+    return row;
+  };
+  // Far context counts for less: a figure may have come in between.
+  const soft = (n) => Math.min(n, 50) + Math.max(0, n - 50) / 2;
+  const codes = (s) => Uint16Array.from(s, (letter) => letter.charCodeAt(0)), a = codes(text), b = codes(page);
+  const before = run(a.slice(0, at), b), after = run(a.slice(at).reverse(), b.slice().reverse());
+  let best = { score: -Infinity };
+  for (let j = 0; j < b.length; j++) {
+    // Section and line numbers come in between: keep to the letters that follow.
+    let same = 0;
+    while (same < 16 && at + same < a.length && b[j + same] === a[at + same]) same++;
+    const score = soft(before[j]) + soft(after[b.length - j]) + (same ? 3 * same : -30) - cost[j];
+    if (score > best.score) best = { score, j };
+  }
+  return best;
+}
+
+// The place on the pages that goes with letter `at` of the source. `boxes` is where
+// TeX puts that line: often several, and near rather than exact.
+async function find({ text, at, boxes }) {
+  const near = pages.filter((_, i) => !boxes.length || boxes.some(([page]) => Math.abs(page - 1 - i) < 2));
+  await Promise.all(near.map(letters));
+  const cost = near.flatMap((p) => {
+    const page = pages.indexOf(p) + 1, far = p.items.map(({ transform }) => Math.min(...boxes.map(([n, , bottom, , height]) => {
+      const off = (page - n) * p.size.height + p.size.height - transform[5] - bottom;
+      return Math.max(0, off - 3, -off - height);
+    })));
+    // Without boxes it is a title or an author: page 1 rather than the running heads.
+    return p.from.map(([item]) => !boxes.length ? (page > 1 ? 40 : 0) : far[item] === 0 ? 0 : 4 + far[item] / 6);
+  });
+  let { score, j } = align(text, at, near.map((p) => p.text).join(""), cost);
+  if (score < (boxes.length ? 12 : 60)) return;
+  const p = near.find((p) => (j -= p.text.length) < 0), [item, part] = p.from.at(j);
+  return { p, item, part };
+}
+
+// Everything on the line that touches a piece of text.
+function lineAround(p, item) {
+  const boxes = p.items.filter((i) => i.str?.trim()).map((i) => ({ item: i, left: i.transform[4], right: i.transform[4] + i.width, base: p.size.height - i.transform[5], height: i.height }));
+  const line = { ...boxes.find((box) => box.item === p.items[item]) };
+  for (let grown = true; grown;) {
+    grown = false;
+    for (const box of boxes) {
+      if (Math.abs(box.base - line.base) > 5 || box.left > line.right + 8 || box.right < line.left - 8 || (box.left >= line.left && box.right <= line.right)) continue;
+      line.left = Math.min(line.left, box.left); line.right = Math.max(line.right, box.right); line.height = Math.max(line.height, box.height);
+      grown = true;
     }
   }
+  return { left: line.left, top: line.base - line.height * 0.9, width: line.right - line.left, height: line.height * 1.15 };
 }
 
 async function show(spot) {
   pending = spot;
   if (!pages.length) return;
   pending = null;
-  if (spot.near) spot = (await findWords(spot.near, spot)) ?? spot;
-  const p = pages[spot.page - 1];
+  const found = spot.text && await find(spot);
+  let p, box;
+  if (found) { p = found.p; box = lineAround(p, found.item); }
+  else if (spot.boxes.length) {
+    const [page, left, bottom, width, height] = spot.boxes[0];
+    p = pages[page - 1]; box = { left, top: bottom - height, width, height };
+  }
   if (!p) return;
   const mark = document.createElement("div");
   mark.className = "mark";
-  mark.style = `left:${spot.x * p.scale - 3}px;top:${(spot.y - spot.height) * p.scale - 3}px;width:${spot.width * p.scale + 6}px;height:${spot.height * p.scale + 6}px`;
-  const top = p.div.getBoundingClientRect().top + (spot.y - spot.height) * p.scale;
-  if (top < 40 || top > innerHeight - 80) scrollBy({ top: top - innerHeight / 3 });
+  mark.style = `left:${box.left * p.scale - 3}px;top:${box.top * p.scale - 3}px;width:${box.width * p.scale + 6}px;height:${box.height * p.scale + 6}px`;
+  const at = p.div.getBoundingClientRect(), top = at.top + box.top * p.scale, left = at.left + (box.left + (found ? found.part * p.items[found.item].width : 0)) * p.scale;
+  scrollBy({ top: spot.heading ? top - 60 : top < 40 || top > innerHeight - 80 ? top - innerHeight / 3 : 0, left: left < 0 || left > innerWidth - 40 ? left - innerWidth / 3 : 0 });
   draw(p).then(() => {
     p.div.append(mark);
     requestAnimationFrame(() => requestAnimationFrame(() => { mark.style.opacity = 0; }));
@@ -173,41 +321,96 @@ async function lettersAt(p, x, y) {
   let best;
   p.items.forEach((item, i) => {
     if (!item.str?.trim()) return;
-    const [left, base] = p.page.getViewport({ scale: 1 }).convertToViewportPoint(item.transform[4], item.transform[5]);
+    const left = item.transform[4], base = p.size.height - item.transform[5];
     const dx = Math.max(left - x, 0, x - left - item.width), dy = Math.max(base - item.height - y, 0, y - base - item.height * 0.3);
     const far = dx + 3 * dy;
     if (!best || far < best.far) best = { far, i, part: Math.min(0.999, Math.max(0, (x - left) / item.width)) };
   });
-  if (!best || best.far > 40) return {};
+  if (!best || best.far > 40) return;
+  // A section number stands for the title behind it.
+  const { str } = p.items[best.i], number = (/^[\d.]+\s+(?=\p{L})/u.exec(str)?.[0].length ?? 0) / str.length;
+  best.part = Math.max(best.part, number);
   let at = -1;
-  p.from.forEach(([i, part], n) => { if (i === best.i && (part <= best.part || at < 0)) at = n; });
-  if (at < 0) return {};
-  const from = Math.max(0, at - 60);
-  return { near: p.text.slice(from, at + 60), at: at - from + 1 };
+  p.from.forEach(([i, part], n) => { if (i <= best.i && (i < best.i || part <= best.part || at < 0)) at = n; });
+  if (at < 0) return;
+  const from = Math.max(0, at - 80);
+  return { text: p.text.slice(from, at + 80), at: at - from };
+}
+
+// The letter of the source that goes with the last double-click. TeX puts it
+// between letters `from` and `to`.
+let clicked;
+function trace({ text, from, to }) {
+  const cost = Array.from(text, (_, j) => from === undefined || j >= from && j <= to ? 0 : 4 + Math.min(40, Math.max(from - j, j - to) / 20));
+  const { score, j } = align(clicked.text, clicked.at, text, cost);
+  say({ letter: score > (from === undefined ? 60 : 12) ? j + 1 : 0 });
 }
 
 let later;
 function resize(change) {
+  if (!pages.length) return;
   const back = place();
   change?.();
   layout();
-  back();
+  go(back);
   clearTimeout(later);
   later = setTimeout(drawNear, 120);
 }
-const zoomTo = (value) => resize(() => { zoom = Math.min(5, Math.max(0.3, value)); });
+
+// Zooming stretches what is drawn, around one spot. The pages are laid out and
+// drawn again once it stops.
+let grip, gliding, goal, began;
+function stretch(value, x, y) {
+  if (!grip) {
+    const wide = document.documentElement.clientWidth, width = (wide - 44) * zoom, left = Math.max(0, (wide - width) / 2), high = main.offsetHeight;
+    grip = { x, y, wide, zoom, left, high, across: (x + scrollX - left) / width, down: (y + scrollY) / high };
+    for (const p of pages) for (const task of Object.values(p.tasks)) task.cancel();
+  }
+  zoom = Math.min(5, Math.max(0.3, value));
+  const by = zoom / grip.zoom, width = (grip.wide - 44) * zoom, high = grip.high * by;
+  grip.to = [
+    width <= grip.wide ? (grip.wide - width) / 2 : Math.min(0, Math.max(grip.wide - width, grip.x - grip.across * width)),
+    Math.min(0, Math.max(innerHeight - high, grip.y - grip.down * high)),
+  ];
+  main.style.transform = `translate(${grip.to[0] + scrollX - by * grip.left}px, ${grip.to[1] + scrollY}px) scale(${by})`;
+  clearTimeout(later);
+  if (!gliding) later = setTimeout(settle, 120);
+}
+function settle() {
+  if (!grip) return;
+  if (gliding) { cancelAnimationFrame(gliding); gliding = null; stretch(goal); }
+  clearTimeout(later);
+  const [left, top] = grip.to;
+  grip = null;
+  main.style.transform = "";
+  layout();
+  scrollTo(-left, -top);
+  drawNear();
+}
+function glide(value) {
+  goal = Math.min(5, Math.max(0.3, value));
+  const step = () => {
+    const far = goal / zoom, there = Math.abs(far - 1) < 0.002;
+    gliding = there ? null : requestAnimationFrame(step);
+    stretch(there ? goal : zoom * far ** 0.35, innerWidth / 2, innerHeight / 3);
+  };
+  if (!gliding) step();
+}
+const pinch = (value, event) => { cancelAnimationFrame(gliding); gliding = null; stretch(value, event.clientX, event.clientY); };
 
 addEventListener("scroll", drawNear, { passive: true });
 addEventListener("resize", () => resize());
 addEventListener("wheel", (event) => {
-  if (!event.ctrlKey) return;
+  if (!event.ctrlKey) return settle();
   event.preventDefault();
-  zoomTo(zoom * Math.exp(-event.deltaY / 100));
+  pinch(zoom * Math.exp(-event.deltaY / 100), event);
 }, { passive: false });
+addEventListener("gesturestart", (event) => { event.preventDefault(); began = zoom; }, { passive: false });
+addEventListener("gesturechange", (event) => { event.preventDefault(); pinch(began * event.scale, event); }, { passive: false });
 addEventListener("keydown", (event) => {
-  if (event.key === "+" || event.key === "=") zoomTo(zoom * 1.1);
-  else if (event.key === "-") zoomTo(zoom / 1.1);
-  else if (event.key === "0") zoomTo(1);
+  if (event.key === "+" || event.key === "=") glide((gliding ? goal : zoom) * 1.1);
+  else if (event.key === "-") glide((gliding ? goal : zoom) / 1.1);
+  else if (event.key === "0") glide(1);
   else if (event.key === "j" || event.key === "k") scrollBy(0, event.key === "j" ? 70 : -70);
   else return;
   event.preventDefault();
@@ -218,13 +421,15 @@ addEventListener("dblclick", async (event) => {
   const box = pages[at].div.getBoundingClientRect();
   const x = (event.clientX - box.left) / pages[at].scale, y = (event.clientY - box.top) / pages[at].scale;
   getSelection().removeAllRanges();
-  say({ page: at + 1, x, y, ...(await lettersAt(pages[at], x, y)) });
+  clicked = await lettersAt(pages[at], x, y);
+  say({ page: at + 1, x, y, words: !!clicked });
 });
 new EventSource("events").onmessage = ({ data }) => {
   const event = JSON.parse(data);
+  if (event.at && event.at.paper !== paper) { start = event.at; paper = start.paper; }
   if (event.load) load();
   if (event.goto) show(event.goto);
-  if (event.click) lettersAt(pages[event.click.page - 1], event.click.x, event.click.y).then((near) => say({ ...event.click, ...near }));
+  if (event.trace) trace(event.trace);
   if (event.paper) document.documentElement.style.background = event.paper;
 };
 </script>

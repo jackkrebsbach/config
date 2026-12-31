@@ -1,9 +1,9 @@
 """Serve one PDF to a browser pane, and pass messages between it and Neovim."""
-import json, mimetypes, os, queue, secrets, sys, threading
+import json, mimetypes, os, queue, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE, PDFJS = os.path.dirname(os.path.abspath(__file__)), sys.argv[1]
-KEY = secrets.token_urlsafe(12)
+PORT, KEY = int(sys.argv[2]), sys.argv[3]
 clients, latest, pdf = [], {}, b""
 
 
@@ -47,13 +47,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path_after_key() != "say":
             return self.send_error(404)
-        say(**json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+        event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "at" in event:
+            latest["at"] = event
+        say(**event)
         self.reply(b"", "text/plain")
 
     def events(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        self.wfile.write(b"retry: 300\n\n")
         mine = queue.Queue()
         for event in latest.values():
             mine.put(event)
@@ -72,17 +76,16 @@ class Handler(BaseHTTPRequestHandler):
             say(panes=len(clients))
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
 server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
-say(url=f"http://127.0.0.1:{server.server_port}/{KEY}/")
 for line in sys.stdin:
     event = json.loads(line)
     if "pdf" in event:
         with open(event["pdf"], "rb") as f:
             pdf = f.read()
         event = {"load": event["pdf"]}
-    if "goto" not in event and "click" not in event:
+    if "goto" not in event and "trace" not in event:
         latest[next(iter(event))] = event
     for each in list(clients):
         each.put(event)

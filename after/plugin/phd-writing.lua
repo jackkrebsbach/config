@@ -15,12 +15,14 @@ end
 
 -- This nvim-treesitter expects one node per capture, but Neovim 0.12 passes a
 -- list, which breaks every note with a fenced language.
+local names = {}
 vim.treesitter.query.add_directive("set-lang-from-info-string!", function(match, _, buf, pred, metadata)
   local node = match[pred[2]]
   if type(node) == "table" then node = node[#node] end
   if not node then return end
   local lang = vim.treesitter.get_node_text(node, buf):lower():match("[%w_+-]+") or ""
-  metadata["injection.language"] = vim.filetype.match({ filename = "a." .. lang }) or lang
+  names[lang] = names[lang] or vim.filetype.match({ filename = "a." .. lang }) or lang
+  metadata["injection.language"] = names[lang]
 end, { force = true })
 
 -- Positron's colors for R and Python, in notes and in their own files.
@@ -34,6 +36,17 @@ local code_colors = {
     plain = "#3B3B3B", text = "#000000", variable = "#001080", constant = "#0070C1", call = "#795E26", type = "#267F99", string = "#A31515",
     escape = "#EE0000", regexp = "#811F3F", number = "#098658", comment = "#008000", keyword = "#0000FF", control = "#AF00DB",
     brackets = { "#0431FA", "#319331", "#7B3814" },
+  },
+  -- The LaTeX colors, used when `vim.g.quiet_code` is set (init.lua).
+  quiet_dark = {
+    plain = "#858585", text = "#a8a8a8", variable = "#dadada", constant = "#cfa88a", call = "#83a9c2", type = "#67b3a3", string = "#cfc9a3",
+    escape = "#cfa88a", regexp = "#cfa88a", number = "#cfa88a", comment = "#7b9d6e", keyword = "#a893dc", control = "#a893dc",
+    brackets = { "#858585", "#858585", "#858585" }, italic = true,
+  },
+  quiet_light = {
+    plain = "#8a8a88", text = "#6b6b69", variable = "#2c2c2b", constant = "#a4552a", call = "#2f6d99", type = "#23766a", string = "#7a6a1f",
+    escape = "#a4552a", regexp = "#a4552a", number = "#a4552a", comment = "#537346", keyword = "#6940a5", control = "#6940a5",
+    brackets = { "#8a8a88", "#8a8a88", "#8a8a88" }, italic = true,
   },
 }
 local code_groups = {
@@ -51,11 +64,12 @@ local code_groups = {
   keyword = "keyword.function keyword.type keyword.operator keyword.coroutine boolean constant.builtin variable.builtin punctuation.special function.macro",
   control = "keyword keyword.import keyword.conditional keyword.repeat keyword.return keyword.exception",
 }
+local function code_palette(name) return code_colors[(vim.g.quiet_code and "quiet_" or "") .. name] end
 local function color_code(name)
-  local c = code_colors[name]
+  local c = code_palette(name)
   for _, lang in ipairs({ "r", "python" }) do
     for color, captures in pairs(code_groups) do
-      for capture in captures:gmatch("%S+") do vim.api.nvim_set_hl(0, "@" .. capture .. "." .. lang, { fg = c[color] }) end
+      for capture in captures:gmatch("%S+") do vim.api.nvim_set_hl(0, "@" .. capture .. "." .. lang, { fg = c[color], italic = c.italic and color == "comment" }) end
     end
     for depth, fg in ipairs(c.brackets) do vim.api.nvim_set_hl(0, "@punctuation.bracket." .. depth .. "." .. lang, { fg = fg }) end
   end
@@ -123,9 +137,34 @@ for lang, extra in pairs({
   end
   vim.treesitter.query.set(lang, "highlights", text .. extra)
 end
+
+-- Markdown takes any [text] for a link, even across lines. Here only
+-- [[notes]], citations, footnotes and callouts are.
+vim.treesitter.query.add_predicate("link?", function(match, _, buf, pred)
+  local node = match[pred[2]]
+  if type(node) == "table" then node = node[#node] end
+  local link = node:parent()
+  if link:type() ~= "shortcut_link" then return true end
+  local before, after = link:prev_sibling(), link:next_sibling()
+  if before and after and before:type() == "[" and after:type() == "]" then return true end
+  local text = vim.treesitter.get_node_text(link, buf)
+  return text:find("@", 1, true) ~= nil or text:find("^%[[%^!]") ~= nil
+end, { force = true })
+do
+  local text = ""
+  for _, file in ipairs(vim.treesitter.query.get_files("markdown_inline", "highlights")) do
+    text = text .. table.concat(vim.fn.readfile(file), "\n") .. "\n"
+  end
+  text = text:gsub('%(shortcut_link%s*%[%s*"%["%s*"%]"%s*%] @markup%.link', "%0 (#link? @markup.link)")
+  text = text:gsub("%[%s*%(link_label%).-%] @markup%.link%.label", "(%0 (#link? @markup.link.label))")
+  vim.treesitter.query.set("markdown_inline", "highlights", text)
+end
 color_code("dark")
 
-local width, font, spacing = 75, "JetBrainsMono-Medium 15", 1.03
+local width, font, spacing = 75, "JetBrainsMono-Medium %d", 1.03
+-- The letters are as large as in iTerm's own profile, except in LaTeX files.
+local normal = 15
+local size, sent = normal, normal
 -- Notion's font, for the title and top bar. The terminal needs a monospace.
 local inter = vim.fn.expand("~/Library/Fonts/Inter-")
 local themes = {
@@ -173,6 +212,15 @@ local properties = api.nvim_create_namespace("phd.properties")
 local footer = api.nvim_create_namespace("obsidian.footer")
 local view, rendered
 local enabled = true
+
+local function mix(from, to, amount)
+  local mixed = "#"
+  for i = 2, 6, 2 do
+    local a, b = tonumber(from:sub(i, i + 1), 16), tonumber(to:sub(i, i + 1), 16)
+    mixed = mixed .. ("%02x"):format(math.floor(a + (b - a) * amount + 0.5))
+  end
+  return mixed
+end
 
 local theme_file = vim.fn.stdpath("state") .. "/phd-writing-theme"
 theme = themes[vim.fn.filereadable(theme_file) == 1 and vim.fn.readfile(theme_file)[1] or "dark"]
@@ -226,13 +274,41 @@ local function apply_colors()
   colors("WritingLabel", { fg = t.muted })
   colors("WritingCitation", { fg = t.accent })
   colors("WritingCode", { bg = t.code })
+  local dim, light = mix(t.paper, t.text, 0.5), t == themes.light
+  colors("WritingDim", { fg = dim })
+  colors("WritingRule @punctuation.special.markdown", { fg = mix(t.paper, t.text, 0.25) })
+  colors("WritingText", { fg = t.text })
+  colors("@markup.quote @markup.quote.markdown", { fg = t.muted })
+  colors("Search", { bg = mix(t.paper, t.accent, 0.35) })
+  colors("CurSearch IncSearch", { fg = t.paper, bg = t.accent })
+  colors("WritingQuote ObsidianDone", { fg = t.accent })
+  colors("ObsidianTodo ObsidianTilde ObsidianRightArrow ObsidianBlockID", { fg = t.bullet })
+  colors("ObsidianHighlightText", { bg = mix(t.paper, light and "#ffd54a" or "#d8b25a", light and 0.45 or 0.32) })
+  for name, fg in pairs({
+    Note = light and "#2f7fb5" or "#83a9c2", Tip = light and "#2f8f7d" or "#67b3a3",
+    Warning = light and "#b7791f" or "#d8b25a", Danger = light and "#c4372b" or "#f0776b",
+  }) do
+    colors("Writing" .. name, { fg = fg })
+    colors("Writing" .. name .. "Title", { fg = fg, bold = true })
+    if name == "Danger" then
+      colors("WritingFault", { bg = mix(t.code, fg, 0.1) })
+      colors("WritingFaultEdge", { fg = fg, bg = mix(t.code, fg, 0.1) })
+    end
+  end
+  colors("DiagnosticUnderlineError", { undercurl = true, sp = light and "#E51400" or "#F14C4C" })
+  colors("DiagnosticUnderlineWarn", { undercurl = true, sp = light and "#BF8803" or "#CCA700" })
+  colors("DiagnosticUnderlineHint", {})
+  colors("DiagnosticUnnecessary", { fg = t.muted })
+  colors("DiagnosticVirtualTextError", { fg = light and "#c0392b" or "#f47067" })
+  colors("DiagnosticVirtualTextWarn", { fg = light and "#a66f00" or "#e2b86b" })
+  colors("WritingQuoteTitle", { fg = t.accent, bold = true })
   colors("MoltenVirtualText", { fg = t.muted })
   colors("MoltenCell", {})
   colors("WritingOutlineLink", { fg = t.text })
   colors("WritingOutlineOver", { fg = t.muted, bg = t.menu })
   colors("WritingHeading @markup.heading @markup.strong @markup.strong.markdown_inline", { fg = t.text, bold = true })
   colors("@markup.math @markup.math.latex", { fg = t.strong })
-  local c = code_colors[t == themes.light and "light" or "dark"]
+  local c = code_palette(t == themes.light and "light" or "dark")
   for name, fg in pairs({
     command = c.call, control = c.control, environment = c.type, variable = c.variable,
     number = c.number, text = c.string, delimiter = t.muted,
@@ -256,7 +332,13 @@ end
 -- profile on exit, on suspend and when returning to the regular editor.
 local profile = vim.env.ITERM_PROFILE
 local changed, styled = false, false
-local styled_cols, styled_rows
+local styled_cols, styled_rows, styled_at, font_resizes
+-- Whether iTerm may still be about to resize for the font.
+local function font_settling()
+  if sent ~= size then return true end
+  if not changed then return font_resizes or not styled_at end
+  return vim.uv.hrtime() - styled_at < 110e6 and vim.o.columns == styled_cols and vim.o.lines == styled_rows
+end
 local function can_style_terminal()
   return vim.env.TERM_PROGRAM == "iTerm.app" and not vim.env.TMUX
     and profile and not profile:find("%c") and #api.nvim_list_uis() > 0
@@ -265,8 +347,8 @@ end
 local function terminal_settings()
   local settings = {
     ["Scrollback in Alternate Screen"] = false,
-    ["Normal Font"] = font, ["Vertical Spacing"] = spacing,
-    ["Use Non-ASCII Font"] = true, ["Non Ascii Font"] = "MesloLGLDZNFM-Regular 13",
+    ["Normal Font"] = font:format(size), ["Vertical Spacing"] = spacing,
+    ["Use Non-ASCII Font"] = true, ["Non Ascii Font"] = ("MesloLGLDZNFM-Regular %d"):format(size - 2),
     -- Send Cmd+Enter and Cmd+Shift+Enter to Neovim, not iTerm's full screen.
     ["Keyboard Map"] = {
       ["0xd-0x100000"] = { Action = 10, Text = "[13;9u" }, ["0xd-0x120000"] = { Action = 10, Text = "[13;10u" },
@@ -301,8 +383,24 @@ local function name_tab()
   api.nvim_ui_send("\027]1337;" .. profile_command({ ["Allow Title Setting"] = true, ["Title Components"] = 1 }) .. "\007\027]0;vault\007")
 end
 
+-- Cover everything, so nothing shows in the wrong font or on the wrong grid.
+local blank
+local function uncover()
+  if blank and api.nvim_win_is_valid(blank) then api.nvim_win_close(blank, true) end
+  blank = nil
+end
+local function cover()
+  if blank then return end
+  blank = api.nvim_open_win(api.nvim_create_buf(false, true), false, {
+    relative = "editor", row = 0, col = 0, width = 999, height = 999, zindex = 1000,
+    style = "minimal", border = "none", focusable = false, noautocmd = true,
+  })
+  vim.wo[blank].winhighlight = "NormalFloat:Normal,EndOfBuffer:Normal"
+  vim.defer_fn(uncover, 600)
+end
+
 local function terminal(on, leaving)
-  if not can_style_terminal() or (changed == on and not (leaving and (styled or named))) then return end
+  if not can_style_terminal() or (changed == on and not (on and sent ~= size) and not (leaving and (styled or named))) then return end
   -- Neovim answers a terminal color change by resetting 'background', which
   -- drops the colorscheme and every image. This view manages both itself.
   if on then
@@ -311,16 +409,28 @@ local function terminal(on, leaving)
     end
   end
   local function send(command) api.nvim_ui_send("\027]1337;" .. command .. "\007") end
-  if on then
+  local was = changed
+  -- With a PDF pane on its way, only the narrower window is the final one.
+  local cols, rows, split = unpack(vim.g.asked_small or { vim.o.columns, vim.o.lines })
+  local function resized()
+    if split then return vim.o.columns < 0.8 * cols end
+    return vim.o.columns ~= cols or vim.o.lines ~= rows
+  end
+  if on and sent ~= size then
+    -- iTerm takes 0.2 s to pass on its new size.
+    sent, changed, vim.g.asked_small = size, true, nil
+    if vim.v.vim_did_enter == 1 then
+      cover()
+      api.nvim__redraw({ flush = true })
+    end
+    send(profile_command(terminal_settings()))
+    vim.wait(400, resized, 2)
+    uncover()
+  elseif on then
     send(profile_command(terminal_settings()))
   else
-    -- Cover the note, so it never shows in the wrong font.
-    local blank = leaving and changed and api.nvim_open_win(api.nvim_create_buf(false, true), false, {
-      relative = "editor", row = 0, col = 0, width = 999, height = 999, zindex = 1000,
-      style = "minimal", border = "none", focusable = false, noautocmd = true,
-    })
-    if blank then
-      vim.wo[blank].winhighlight = "NormalFloat:Normal,EndOfBuffer:Normal"
+    if leaving and changed then
+      cover()
       api.nvim__redraw({ flush = true })
     end
     -- By default iTerm copies the screen into the shell history whenever
@@ -329,19 +439,20 @@ local function terminal(on, leaving)
     send(profile_command({ ["Scrollback in Alternate Screen"] = false }))
     if leaving then
       -- Let iTerm finish resizing, or the shell draws its prompt too narrow.
-      local cols, rows = vim.o.columns, vim.o.lines
-      if changed and (cols ~= styled_cols or rows ~= styled_rows) then
+      if changed and font_resizes then
         api.nvim__redraw({ flush = true })
-        vim.wait(400, function() return vim.o.columns ~= cols or vim.o.lines ~= rows end, 5)
+        vim.wait(400, resized, 5)
       end
-      if blank and vim.v.exiting == vim.NIL then api.nvim_win_close(blank, true) end
+      if vim.v.exiting == vim.NIL then uncover() end
       api.nvim_ui_send("\027[0m\027[2J\027[H")
       send("SetProfile=" .. profile)
     end
+    sent = normal
   end
   if not leaving then name_tab() end
   styled = not leaving
   styled_cols, styled_rows = vim.o.columns, vim.o.lines
+  if on and not was then styled_at = vim.uv.hrtime() end
   changed = on
 end
 
@@ -432,8 +543,14 @@ local function restore_images()
   end))
 end
 
+local function image_window(buf)
+  if view and view.buf == buf and view:valid() then return view.win end
+  local wins = vim.b[buf].studio_notebook and vim.fn.win_findbuf(buf) or {}
+  return #wins == 1 and wins[1] or nil
+end
+
 local function prepare_images(buf)
-  if vim.b[buf].snacks_image_attached or not inline_terminal() then return end
+  if vim.b[buf].snacks_image_attached or not inline_terminal() then return sessions[buf] end
   local image = Snacks.image
   if image.config.enabled == false or not image.config.doc.enabled or not image.config.doc.inline then return end
   image.terminal.detect(function() end)
@@ -455,19 +572,24 @@ local function prepare_images(buf)
   local normal_update = session.update
   local generation = 0
   function session:update()
-    local win = view
+    local win = image_window(buf)
     if not api.nvim_buf_is_loaded(buf) then return end
-    if not win or win.buf ~= buf or not win:valid() then
+    if not win then
       self.span = nil
       if #vim.fn.win_findbuf(buf) > 0 then return normal_update(self) end
       return
     end
-    local info = vim.fn.getwininfo(win.win)[1]
+    vim.fn.line("w$", win)
+    local info = vim.fn.getwininfo(win)[1]
     local top, bottom = info.topline, info.botline
     local tick, cols = api.nvim_buf_get_changedtick(buf), info.width
     local span = self.span
     local scroll = span and span.tick == tick and span.cols == cols and span.height == info.height
-    if scroll and top >= span.first + 4 and bottom <= span.last - 4 then return end
+    if scroll and top >= span.first + 4 and bottom <= span.last - 4 then
+      -- A look elsewhere that is still being prepared would clear these images.
+      generation = generation + 1
+      return
+    end
     local first, last = top - 10, bottom + 10
     local from, to = first, last
     if scroll and first <= span.last and last >= span.first then
@@ -478,7 +600,7 @@ local function prepare_images(buf)
     generation = generation + 1
     local request = generation
     local function place(matches)
-      if request ~= generation or view ~= win or win.buf ~= buf or not win:valid()
+      if request ~= generation or image_window(buf) ~= win
         or api.nvim_buf_get_changedtick(buf) ~= tick then return end
       self.span = { tick = tick, cols = cols, height = info.height, first = first, last = last }
       -- Repeated expressions share the same PNG. Match by position too,
@@ -507,11 +629,8 @@ local function prepare_images(buf)
         -- Deleting a line and undoing it drops the marks, not the image.
         local mark = p.eids[1] and api.nvim_buf_get_extmark_by_id(buf, image.placement.ns, p.eids[1], { details = true })
         if mark and (not mark[1] or mark[3].invalid) then p._state = nil end
-        -- Place cached visible images in this frame. Offscreen placements
-        -- can use Snacks' ordinary scheduled update.
-        if (not scroll or (m.range[1] <= bottom and m.range[3] >= top)) and p:ready() then
-          image.placement.update(p)
-        end
+        -- Each new image redraws the screen, so place all cached ones in this frame.
+        if p:ready() then image.placement.update(p) end
       end
       self.idx = {}
       for id, p in pairs(self.imgs) do if not keep[id] then p:close() end end
@@ -519,12 +638,15 @@ local function prepare_images(buf)
       for _, p in pairs(keep) do
         for _, id in ipairs(p.eids) do self.idx[id] = p end
       end
-      if api.nvim_get_current_win() == win.win then self:conceal() end
+      if api.nvim_get_current_win() == win then self:conceal() end
     end
     from, to = math.max(1, from), math.min(to, api.nvim_buf_line_count(buf))
     if from > to then return place({}) end
+    -- Otherwise a long read finishes later, and the source shows until then.
+    if scroll then vim.treesitter.get_parser(buf, "markdown"):parse({ from, to }) end
     image.doc.find(buf, place, { from = from, to = to })
   end
+  return session
 end
 
 -- Snacks bakes the global math highlight into the TeX source. Keep the
@@ -710,12 +832,11 @@ local function writing_math(win)
   end, refresh
 end
 
--- Hide Markdown marks on the cursor line except while typing. Code fences and
--- properties are whole hidden lines, so those still show under the cursor.
+-- Hide Markdown marks on the cursor line except while typing. Properties are
+-- whole hidden lines, so those still show under the cursor.
 require("utils.snacks_math").marks = function(row)
   if not view or api.nvim_get_current_win() ~= view.win then return end
   local lines = api.nvim_buf_get_lines(0, 0, row, false)
-  if lines[row]:match("^%s*```") or lines[row]:match("^%s*~~~") then return end
   if lines[1] == "---" and not vim.list_contains(vim.list_slice(lines, 2, row - 1), "---") then return end
   return "nc"
 end
@@ -758,6 +879,23 @@ local function show_fences(buf)
   hl._queries.markdown = getmetatable(hl:get_query("markdown")).new("markdown", text)
   -- Nothing hides whole lines now, so skip checking each one after every edit.
   hl._conceal_line = nil
+  -- Lines hidden before that would stay hidden, along with their output.
+  api.nvim_buf_clear_namespace(buf, api.nvim_create_namespace("nvim.treesitter.highlighter"), 0, -1)
+  -- The covered window folds the whole note into one line. Don't read it all for that.
+  local tree, prepare = hl.tree, hl.prepare_highlight_states
+  local parse = tree.parse
+  function tree:parse(ranges, ...)
+    if view and view.buf == buf and view:valid() and type(ranges) == "table" and #ranges == 2 and type(ranges[1]) == "table" then
+      ranges = { { vim.fn.line("w0", view.win) - 1, vim.fn.line("w$", view.win) + 1 } }
+    end
+    return parse(self, ranges, ...)
+  end
+  function hl:prepare_highlight_states(first, last)
+    -- The note itself can also have more lines than the screen, with its properties and equations folded away.
+    if view and view.buf == buf and view:valid() and last - first > vim.o.lines
+      and (first < vim.fn.line("w0", view.win) - 1 or last > vim.fn.line("w$", view.win)) then last = first end
+    prepare(self, first, last)
+  end
 end
 
 local function clear_properties()
@@ -886,6 +1024,12 @@ draw_bar = function()
   draw_label("right", { { right, "WritingLabel" } })
 end
 
+-- Neovim redraws every row at each step while the top line is a hidden one.
+local function skip_hidden()
+  if not rendered or rendered.editing or rendered.last == 0 or rendered.buf ~= api.nvim_get_current_buf() then return end
+  if vim.fn.line("w0") <= rendered.last then vim.fn.winrestview({ topline = rendered.last + 1 }) end
+end
+
 -- Fold the frontmatter away. Moving into it reveals the YAML for editing.
 local function draw_properties(opening)
   if not view or api.nvim_get_current_win() ~= view.win then return end
@@ -909,7 +1053,8 @@ local function draw_properties(opening)
   if opening and row == 1 and last > 0 and api.nvim_buf_line_count(buf) > last then
     row = last + 1
     while lines[row] == "" and lines[row + 1] do row = row + 1 end
-    api.nvim_win_set_cursor(0, { row, 0 })
+    -- While a note is being entered, Neovim still has to put back its last place.
+    if not view.entering then api.nvim_win_set_cursor(0, { row, 0 }) end
   end
   rendered = { buf = buf, tick = tick, last = last, editing = row <= last, fields = read_properties(lines, last) }
   if last > 0 or lines[1] ~= "---" then rendered.header = vim.list_slice(lines, 1, math.max(1, last)) end
@@ -976,17 +1121,27 @@ local fences = {}
 fenced_rows = function(buf)
   local tick = api.nvim_buf_get_changedtick(buf)
   if fences.buf == buf and fences.tick == tick then return fences.rows end
-  local rows, open = {}, nil
+  local rows, tables, open, piped = {}, {}, nil, nil
   for i, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
     local fence = line:match("^%s*(```+)") or line:match("^%s*(~~~+)")
     if fence and (not open or fence:sub(1, #open) == open) then
-      open, rows[i] = not open and fence or nil, true
+      open, rows[i] = not open and fence or nil, open and "close" or "open"
     elseif open then
       rows[i] = true
     end
+    if not open and line:byte(1) == 124 then
+      piped = piped or { first = i }
+      piped.last, tables[i] = i, piped
+    else
+      piped = nil
+    end
   end
-  fences = { buf = buf, tick = tick, rows = rows }
+  fences = { buf = buf, tick = tick, rows = rows, tables = tables }
   return rows
+end
+
+local function cells(text)
+  return text:find("[\128-\255\t]") and vim.fn.strdisplaywidth(text) or #text
 end
 
 -- Marks by row. Only rows that come out different are redrawn.
@@ -994,7 +1149,7 @@ local function put(want, row, line, col, opts)
   local entry = want[row] or { sig = {}, marks = {} }
   want[row] = entry
   table.insert(entry.marks, { line, col, opts })
-  local sig = { line - row, col, opts.end_row and opts.end_row - row or "", opts.end_col or "", opts.conceal or "", opts.conceal_lines or "", opts.virt_text_pos or "" }
+  local sig = { line - row, col, opts.end_row and opts.end_row - row or "", opts.end_col or "", opts.conceal or "", opts.conceal_lines or "", opts.virt_text_pos or "", opts.virt_text_win_col or "", opts.hl_group or "" }
   for _, chunk in ipairs(opts.virt_text or {}) do
     table.insert(sig, chunk[1])
     table.insert(sig, type(chunk[2]) == "table" and table.concat(chunk[2], ",") or chunk[2])
@@ -1031,30 +1186,150 @@ local function apply(ns, buf, shown, want)
   return { buf = buf, tick = tick, count = count, rows = rows }
 end
 
--- Keep code off the edge of its box.
+-- Keep code off the edge of its box, and round the corners.
 local pad, padded = api.nvim_create_namespace("phd.pad"), { rows = {} }
 local function draw_padding()
   if not view or not view:valid() then return end
-  local buf = view.buf
+  local buf, cols = view.buf, api.nvim_win_get_width(view.win)
+  local want, fenced = {}, fenced_rows(buf)
+  local corners = next(fenced) and require("utils.corners").get() or {}
+  local place = table.concat({ cols, corners.key or "", #corners }, " ")
+  if place ~= padded.place then padded.tick, padded.fenced = nil, nil end
   if padded.buf == buf and padded.tick == api.nvim_buf_get_changedtick(buf) then return end
-  local want = {}
-  for i in pairs(fenced_rows(buf)) do
-    put(want, i - 1, i - 1, 0, { virt_text = { { "  ", "WritingCode" } }, virt_text_pos = "inline", right_gravity = false })
+  if padded.buf == buf and padded.count == api.nvim_buf_line_count(buf) and api.nvim_get_mode().mode:sub(1, 1) == "i"
+    and vim.deep_equal(padded.fenced, fenced) then
+    padded.tick = api.nvim_buf_get_changedtick(buf)
+    return
+  end
+  for i, kind in pairs(fenced) do
+    local at = #corners == 7 and ({ open = 4, close = 6 })[kind]
+    local left = at and { corners[at], { " ", "WritingCode" } } or { { "  ", "WritingCode" } }
+    put(want, i - 1, i - 1, 0, { virt_text = left, virt_text_pos = "inline", right_gravity = false })
+    if at then put(want, i - 1, i - 1, 0, { priority = 400, virt_text = { corners[at + 1] }, virt_text_win_col = cols - 1 }) end
   end
   padded = apply(pad, buf, padded, want)
+  padded.fenced, padded.place = fenced, place
+end
+
+require("utils.corners").changed.notes = draw_padding
+
+-- Marks that stand in for the source: bars along quotes, titles of callouts,
+-- lines, tables with straight columns and finished tasks. The line being edited
+-- shows its source.
+local dressing = {}
+local callouts = {}
+for look, kinds in pairs({
+  ["Note 󰋽"] = "note info todo", ["Quote 󰨸"] = "abstract summary tldr example quote cite", ["Tip 󰌶"] = "tip hint important success check done",
+  ["Warning 󰀪"] = "warning caution attention question help faq", ["Danger 󰅙"] = "danger error failure fail missing bug",
+}) do
+  for kind in kinds:gmatch("%S+") do callouts[kind] = vim.split(look, " ") end
+end
+
+-- The width a cell shows with its marks hidden, or nil for what can't be known here.
+local function cell_width(text)
+  if text:find("[$@#<]") or text:find("](", 1, true) then return end
+  text = text:gsub("%[%[[^%]|]*\\?|([^%]]*)%]%]", "%1"):gsub("%[%[(.-)%]%]", "%1"):gsub("[*`]", ""):gsub("==", "")
+  return vim.fn.strdisplaywidth(text)
+end
+local function lay_table(buf, found, cols)
+  local lines, widths, rows = api.nvim_buf_get_lines(buf, found.first - 1, found.last, false), {}, {}
+  if #lines < 2 or not lines[2]:find("^[%s|:%-]+$") then return end
+  for n, line in ipairs(lines) do
+    local row, at = {}, 1
+    -- A pipe in code or after a backslash belongs to the text.
+    local bare = line:gsub("`[^`]*`", function(code) return ("x"):rep(#code) end):gsub("\\|", "xx"):gsub("%[%[[^%]]*%]%]", function(link) return ("x"):rep(#link) end)
+    while true do
+      local pipe = bare:find("|", at + 1, true)
+      if not pipe then break end
+      local width = n == 2 and 0 or cell_width(line:sub(at + 1, pipe - 1))
+      if not width then return end
+      table.insert(row, { first = at, last = pipe - 1, width = width })
+      widths[#row] = math.max(widths[#row] or 0, width)
+      at = pipe
+    end
+    if #row == 0 or #vim.trim(line:sub(at + 1)) > 0 then return end
+    rows[n] = row
+  end
+  local total = 1
+  for _, width in ipairs(widths) do total = total + width + 1 end
+  local laid = { rows = rows, width = math.min(cols, total), pads = {} }
+  for n, row in ipairs(rows) do
+    laid.pads[n] = 0
+    for i, cell in ipairs(row) do
+      cell.pad = widths[i] - cell.width
+      local rule = rows[2][i] and vim.trim(lines[2]:sub(rows[2][i].first + 1, rows[2][i].last)) or ""
+      cell.right = rule:sub(-1) == ":" and rule:sub(1, 1) ~= ":"
+      laid.pads[n] = laid.pads[n] + cell.pad
+    end
+    if n ~= 2 and vim.fn.strdisplaywidth(lines[n]) + laid.pads[n] > cols then return end
+  end
+  return laid
+end
+
+local function dress_table(want, buf, i, line, cols)
+  local found = fences.tables[i]
+  if found.cols ~= cols then found.cols, found.laid = cols, lay_table(buf, found, cols) or false end
+  local laid, n = found.laid, i - found.first + 1
+  if not laid then return end
+  if n == 2 then
+    put(want, i - 1, i - 1, 0, { end_col = #line, conceal = "" })
+    return put(want, i - 1, i - 1, 0, { virt_text = { { ("─"):rep(laid.width), "WritingRule" } }, virt_text_win_col = 0 })
+  end
+  for _, cell in ipairs(laid.rows[n]) do
+    put(want, i - 1, i - 1, cell.first - 1, { end_col = cell.first, conceal = " ", priority = 5000 })
+    if cell.pad > 0 then
+      put(want, i - 1, i - 1, cell.right and cell.first or cell.last, { virt_text = { { (" "):rep(cell.pad) } }, virt_text_pos = "inline" })
+    end
+    put(want, i - 1, i - 1, cell.last, { end_col = cell.last + 1, conceal = " ", priority = 5000 })
+  end
+end
+
+local function dress_quote(want, buf, i, line, marks)
+  -- A callout's first line names its kind and colors the lines below.
+  local first = i
+  while first > 1 and (api.nvim_buf_get_lines(buf, first - 2, first - 1, false)[1] or ""):byte(1) == 62 do first = first - 1 end
+  local kind = api.nvim_buf_get_lines(buf, first - 1, first, false)[1]:match("^>%s*%[!([%w-]+)%]")
+  local look = kind and (callouts[kind:lower()] or callouts.note)
+  for at in marks:gmatch("()>") do
+    put(want, i - 1, i - 1, at - 1, {
+      virt_text = { { "▎", "Writing" .. (look and at == 1 and look[1] or "Quote") } }, virt_text_win_col = at - 1, virt_text_repeat_linebreak = true, priority = 6000,
+    })
+  end
+  if not look or i ~= first then return end
+  local open, close, title = line:match("()%[!.-%][+-]?()%s*(.*)$")
+  local name = kind:sub(1, 1):upper() .. kind:sub(2):lower()
+  put(want, i - 1, i - 1, open - 1, { end_col = close - 1, conceal = "", hl_group = "Normal", priority = 5000 })
+  put(want, i - 1, i - 1, open - 1, { virt_text = { { look[2] .. (title == "" and " " .. name or ""), "Writing" .. look[1] .. "Title" } }, virt_text_pos = "inline" })
+  if title ~= "" then put(want, i - 1, i - 1, close - 1, { end_col = #line, hl_group = "Writing" .. look[1] .. "Title", priority = 5000 }) end
+end
+
+function dressing.draw(want, buf, i, line, above, fenced, cols)
+  if fenced then return end
+  local start = line:byte(1)
+  if start == 62 then return dress_quote(want, buf, i, line, line:match("^[> ]*")) end
+  if fences.tables[i] then return dress_table(want, buf, i, line, cols) end
+  if (start == 45 or start == 42 or start == 95) and above == "" and (line:find("^%-[%- ]*%-[%- ]*%-%s*$") or line:find("^%*[%* ]*%*[%* ]*%*%s*$") or line:find("^_[_ ]*_[_ ]*_%s*$")) then
+    put(want, i - 1, i - 1, 0, { end_col = #line, conceal = "", priority = 5000 })
+    return put(want, i - 1, i - 1, 0, { virt_text = { { ("─"):rep(cols), "WritingRule" } }, virt_text_win_col = 0 })
+  end
+  local done = line:match("^%s*[-*+] %[[xX]%] ()")
+  if done then put(want, i - 1, i - 1, done - 1, { end_col = #line, hl_group = "WritingDim", priority = 4000 }) end
+end
+
+-- Rows after the first start below the text of a list item or quote.
+local list_marks = [[^\s*\%(\%(>\s\=\)\+\|[-*+]\s\+\|\d\+[.)]\s\+\)]]
+local function hang(line)
+  return cells(line:match("^[> ]*>%s?") or line:match("^%s*[-*+]%s+") or line:match("^%s*%d+[.)]%s+") or line:match("^%s*"))
 end
 
 -- Neovim wraps by the source text, so hidden TeX and citation keys break a
 -- line early. Lay the visible text out again and draw it over the line's own
 -- rows, hiding a blank line below for each row that is left over. The line
 -- under the cursor stays as Neovim draws it.
-local flow = api.nvim_create_namespace("phd.flow")
+local flow, cites = api.nvim_create_namespace("phd.flow"), api.nvim_create_namespace("phd.citations")
 local heads, flowed, flow_queued, flow_shown = {}, nil, false, { rows = {} }
 
 -- The text a line shows, as pieces of { text, highlights, width }.
-local function cells(text)
-  return text:find("[\128-\255\t]") and vim.fn.strdisplaywidth(text) or #text
-end
 local function near_trees(parser, first, last)
   local trees = {}
   parser:for_each_tree(function(tree, child)
@@ -1095,7 +1370,7 @@ local function visible(buf, row, line, trees, skip)
   for _, mark in ipairs(marks) do
     local d = mark[4]
     if d.ns_id ~= flow and d.ns_id ~= skip and not d.invalid then
-      if d.conceal_lines or d.virt_text_win_col then return end
+      if d.conceal_lines or d.virt_text_win_col and d.ns_id ~= cites then return end
       local first = mark[2] < row and 0 or mark[3]
       local last = d.end_row and (d.end_row > row and size or d.end_col) or first
       if d.hl_group then style(first, last, d.hl_group) end
@@ -1116,7 +1391,7 @@ local function visible(buf, row, line, trees, skip)
       end
     end
   end
-  local pieces, changed_text = {}, false
+  local pieces, changed_text, columns = {}, false, {}
   local function add(text, hl)
     if type(hl) == "string" and hl:find("^SnacksImage") then
       table.insert(pieces, { text, hl, vim.fn.strdisplaywidth(text) })
@@ -1129,15 +1404,19 @@ local function visible(buf, row, line, trees, skip)
   end
   local function chunks(list) for _, chunk in ipairs(list) do add(chunk[1], chunk[2]) end end
   local starts = vim.str_utf_pos(line)
+  local function came_from(i, count) for k = count + 1, #pieces do pieces[k][4] = i end end
   for n, i in ipairs(starts) do
+    local count = #pieces
     if before[i] then chunks(before[i]) end
     if over[i] then chunks(over[i]) end
     if hide[i] then changed_text = true end
     local text = hide[i] or line:sub(i, (starts[n + 1] or size + 1) - 1)
     if text ~= "" and text ~= "cover" then add(text, hls[i] or "Normal") end
+    came_from(i, count)
+    columns[i - 1] = over[i] ~= nil or text ~= "" and text ~= "cover"
   end
   if before[size + 1] then chunks(before[size + 1]) end
-  return changed_text and pieces or nil
+  return changed_text and pieces or nil, columns, hide, hls
 end
 
 local function wrap(pieces, cols, indent)
@@ -1172,7 +1451,7 @@ local function wrap(pieces, cols, indent)
   return rows
 end
 
-local function draw_row(want, row, col, pieces, cols)
+local function fill_row(pieces, cols)
   local used, text = 0, {}
   for _, piece in ipairs(pieces) do
     local last = text[#text]
@@ -1181,6 +1460,9 @@ local function draw_row(want, row, col, pieces, cols)
     used = used + piece[3]
   end
   if used < cols then table.insert(text, { (" "):rep(cols - used), "Normal" }) end
+  return text
+end
+local function draw_row(want, row, col, text)
   -- Above Snacks' own images (4096), which sit where the source text wraps.
   put(want, row, row, col, { virt_text = text, virt_text_pos = "overlay", priority = 5000 })
 end
@@ -1200,31 +1482,69 @@ end
 
 -- How tall each paragraph is away from the cursor, so it stays that tall under it.
 local rest, kept = {}, {}
-local function draw_paragraph(want, borrow, trees, buf, row, line, cols, cursor, inside, above_cursor)
+-- The paragraphs drawn that way now, by line.
+local drawn_rows = {}
+-- Paragraphs already laid out since the last edit, by what they look like.
+local laid_out, laid_tick = {}, nil
+local function look(buf, row)
+  local parts = {}
+  for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, -1, { row, 0 }, { row, -1 }, { details = true, overlap = true })) do
+    local d = mark[4]
+    if d.ns_id ~= flow then
+      vim.list_extend(parts, { d.ns_id, mark[2], mark[3], d.end_row or "", d.end_col or "", d.conceal or "", d.hl_group or "", d.virt_text_pos or "",
+        d.conceal_lines or "", d.virt_text_win_col or "", tostring(d.invalid), d.priority or "" })
+      for _, chunk in ipairs(d.virt_text or {}) do
+        table.insert(parts, chunk[1])
+        table.insert(parts, type(chunk[2]) == "table" and table.concat(chunk[2], ",") or chunk[2] or "")
+      end
+    end
+  end
+  return table.concat(parts, "\1")
+end
+-- How many blank lines below a paragraph may be hidden once one was typed there.
+local typed_below, limits = api.nvim_create_namespace("phd.typed"), {}
+local function find_limit(buf, row)
+  local mark = api.nvim_buf_get_extmarks(buf, typed_below, { row, 0 }, { row, -1 }, {})[1]
+  local limit = mark and limits[buf .. ":" .. mark[1]]
+  if limit and vim.fn.undotree(buf).seq_cur >= limit.seq then return limit end
+  if mark then api.nvim_buf_del_extmark(buf, typed_below, mark[1]) end
+end
+local function set_limit(buf, row, hidden)
+  local id = api.nvim_buf_set_extmark(buf, typed_below, row, 0, {})
+  limits[buf .. ":" .. id] = { hidden = hidden, seq = vim.fn.undotree(buf).seq_cur }
+end
+local function hidden_blanks(buf, row, blanks, cursor)
+  local hidden = {}
+  for _, mark in ipairs(api.nvim_buf_get_extmarks(buf, flow, { row + 1, 0 }, { row + blanks, -1 }, { details = true })) do
+    if mark[4].conceal_lines and mark[2] ~= cursor - 1 then hidden[mark[2]] = true end
+  end
+  return hidden
+end
+local function draw_paragraph(want, borrow, find_trees, buf, row, line, cols, cursor, inside, above_cursor)
   local rows = api.nvim_win_text_height(view.win, { start_row = row, end_row = row })
   rows = rows.all - rows.fill
   if rows < 2 then return end
   local inserting = api.nvim_get_mode().mode:sub(1, 1) == "i"
-  local key, count = cols .. " " .. line, api.nvim_buf_line_count(buf)
-  local known = inside and (inserting and rows - (kept.row == row and kept.count == count and kept.spare or 0) or rest[key])
-  local pieces = not known and visible(buf, row, line, trees)
-  if not known and not pieces then return end
-  local indent = cells(line:match("^%s*"))
-  local starts = { 0 }
-  for i = 2, rows do
-    starts[i] = vim.fn.virtcol2col(view.win, row + 1, (i - 1) * cols + indent + 1) - 1
-    if starts[i] <= starts[i - 1] then return end
-  end
-  local blanks = 0
-  for _, text in ipairs(api.nvim_buf_get_lines(buf, row + 1, row + rows, false)) do
+  local blanks, count = 0, api.nvim_buf_line_count(buf)
+  for _, text in ipairs(api.nvim_buf_get_lines(buf, row + 1, row + rows + 20, false)) do
     if text ~= "" then break end
     blanks = blanks + 1
   end
   -- The space above a heading can give up rows too.
   local gap = blanks == 0 and gap_rows.rows[row + 1]
-  local room = gap or blanks
-  local height = known
-  if not known then
+  local room = gap or math.min(blanks, rows - 1)
+  local key = cols .. " " .. room .. " " .. line
+  local known = inside and (inserting and rows - (kept.row == row and kept.count == count and kept.spare or 0) or rest[key])
+  local indent = hang(line)
+  local function lay_out()
+    local pieces = not known and visible(buf, row, line, find_trees())
+    if not known and not pieces then return false end
+    local starts = { 0 }
+    for i = 2, rows do
+      starts[i] = vim.fn.virtcol2col(view.win, row + 1, (i - 1) * cols + indent + 1) - 1
+      if starts[i] <= starts[i - 1] then return false end
+    end
+    if known then return { height = known } end
     -- With nothing to hide, fill the same rows with shorter lines, and don't
     -- leave a word or two alone on the last one.
     local laid, limit = wrap(pieces, cols, indent), cols
@@ -1240,20 +1560,45 @@ local function draw_paragraph(want, borrow, trees, buf, row, line, cols, cursor,
         laid, limit = shorter, limit - 1
       end
     end
-    if #laid > rows then return end
-    height = #laid
-    if not inside then
-      rest[key] = height
-      for i = 1, rows do draw_row(want, row, starts[i], laid[i] or {}, i == 1 and cols or cols - indent) end
+    if #laid > rows then return false end
+    local text = {}
+    for i = 1, rows do text[i] = fill_row(laid[i] or {}, i == 1 and cols or cols - indent) end
+    return { height = #laid, starts = starts, text = text, laid = laid, indent = indent }
+  end
+  local result
+  if known then result = lay_out() else
+    local looks = table.concat({ row, rows, room, cols, line, look(buf, row) }, "\2")
+    result = laid_out[looks]
+    if result == nil then
+      result = lay_out()
+      laid_out[looks] = result
     end
   end
+  if not result then return end
+  local height = result.height
+  if not known and not inside then
+    rest[key], drawn_rows[row + 1] = height, result
+    for i = 1, rows do draw_row(want, row, result.starts[i], result.text[i]) end
+  end
   local spare = math.max(0, math.min(rows - height, room))
+  local limit = not gap and spare > 0 and find_limit(buf, row)
+  if limit then spare = math.min(spare, limit.hidden) end
   if inside and not inserting then kept = { row = row, count = count, spare = spare } end
   if gap and spare > 0 then
     borrow[row + 1] = spare
-  elseif spare > 0 and not (inserting and above_cursor) then
-    -- Hide a blank line other than the cursor's when there is one.
-    local skip = blanks > spare and cursor - 1
+  elseif inserting and above_cursor and blanks > 0 then
+    -- A line added while typing shows, and the others stay as they are.
+    local hidden = hidden_blanks(buf, row, blanks, cursor)
+    for blank in pairs(hidden) do put(want, row, blank, 0, { end_row = blank, conceal_lines = "" }) end
+    local count_hidden = vim.tbl_count(hidden)
+    if limit then
+      limit.hidden = math.min(limit.hidden, count_hidden)
+    elseif count_hidden < spare then
+      set_limit(buf, row, count_hidden)
+    end
+  elseif spare > 0 then
+    -- Hide a blank line other than the cursor's when there is one, and never the last.
+    local skip = (blanks > spare or cursor == count) and cursor - 1
     for blank = row + 1, row + blanks do
       if spare > 0 and blank ~= skip then
         put(want, row, blank, 0, { end_row = blank, conceal_lines = "" })
@@ -1269,7 +1614,7 @@ local head_sizes = { 1.4, 1.2, 1.05 }
 local function flow_soon()
   if flow_queued then return end
   flow_queued = true
-  vim.schedule(function() flow_queued = false reflow(true) end)
+  vim.schedule(function() if flow_queued then flow_queued = false reflow(true) end end)
 end
 redrawn = flow_soon
 local function clear_heads()
@@ -1287,7 +1632,7 @@ local function draw_head(want, row, line, cols, used)
   used[key] = true
   local head = heads[key]
   local function show()
-    if head.cells and head.width <= cols then draw_row(want, row, 0, { { head.cells[1], head.cells[2], head.width } }, cols) end
+    if head.cells and head.width <= cols then draw_row(want, row, 0, fill_row({ { head.cells[1], head.cells[2], head.width } }, cols)) end
   end
   if head then return show() end
   head = {}
@@ -1337,18 +1682,27 @@ reflow = function(force)
     from = math.min(cursor, vim.fn.line("v"))
     to = math.max(cursor, vim.fn.line("v"))
   end
-  local first, last = math.max(1, info.topline - 10), math.min(api.nvim_buf_line_count(buf), info.botline + 10)
+  local first, last = math.max(1, info.topline - 10), math.min(api.nvim_buf_line_count(buf), vim.fn.line("w$", win) + 10)
   local state = table.concat({ buf, api.nvim_buf_get_changedtick(buf), from, to, first, last, info.width }, " ")
   if state == flowed and not force then return end
-  flowed = state
+  flowed, flow_queued = state, false
   local parser = vim.treesitter.get_parser(buf, "markdown", { error = false })
   if not parser then return end
-  parser:parse({ first - 1, last })
   draw_gaps()
+  drawn_rows = {}
   local want, borrow, used, trees = {}, {}, {}, nil
+  local function find_trees()
+    if not trees then
+      parser:parse({ first - 1, last })
+      trees = near_trees(parser, first - 1, last)
+    end
+    return trees
+  end
+  local tick = buf .. " " .. api.nvim_buf_get_changedtick(buf)
+  if laid_tick ~= tick then laid_out, laid_tick = {}, tick end
   local fenced, images = fenced_rows(buf), inline_terminal() and vim.fn.executable("magick") == 1
   local lines = api.nvim_buf_get_lines(buf, first - 1, last, false)
-  -- While typing, blank lines between a paragraph and the cursor stay visible.
+  -- While typing, blank lines between a paragraph and the cursor don't change.
   local above = from
   while above > first and lines[above - first] == "" do above = above - 1 end
   for n, line in ipairs(lines) do
@@ -1360,8 +1714,7 @@ reflow = function(force)
           draw_head(want, i - 1, line, info.width, used)
         end
       elseif #line > info.width then
-        trees = trees or near_trees(parser, first - 1, last)
-        draw_paragraph(want, borrow, trees, buf, i - 1, line, info.width, cursor, inside, above < from and i == above - 1)
+        draw_paragraph(want, borrow, find_trees, buf, i - 1, line, info.width, cursor, inside, i < from and i == above - 1)
       end
     end
   end
@@ -1378,9 +1731,55 @@ reflow = function(force)
   end
 end
 
+-- obsidian.nvim styles the links of the whole note again after each edit. Style
+-- the rows on screen, and others before they scroll into view.
+local obsidian, linked = require("obsidian.ui"), {}
+local function inner(fn, name)
+  for i = 1, 60 do
+    local found, value = debug.getupvalue(fn, i)
+    if found == name then return value, i end
+  end
+end
+local line_marks, allowed, count_words
+local function style_links(buf, ns, opts)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  if linked.buf ~= buf or linked.tick ~= tick then linked = { buf = buf, tick = tick, rows = {} } end
+  local document
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    local covered = view and view.buf == buf and win == view.parent_win
+    local first, last = math.max(1, vim.fn.line("w0", win) - 20), math.min(api.nvim_buf_line_count(buf), vim.fn.line("w$", win) + 20)
+    for row = first, covered and 0 or last do
+      if not linked.rows[row] then
+        linked.rows[row] = true
+        document = document or require("obsidian.document").get(buf)
+        local old = obsidian.ExtMark.collect(buf, ns, { row - 1, 0 }, { row - 1, -1 })
+        local new = allowed(line_marks(document.lines[row], row - 1, opts), document)
+        for _, mark in ipairs(new) do if not vim.list_contains(old, mark) then mark:materialize(buf, ns) end end
+        for _, mark in ipairs(old) do if not vim.list_contains(new, mark) then mark:clear(buf, ns) end end
+      end
+    end
+  end
+end
+-- The word count below a note is covered here, so only count when it shows again.
+local uncounted = {}
+local function count_later(buf, backlinks)
+  if view and view.buf == buf and not backlinks then uncounted[buf] = true else count_words(buf, backlinks) end
+end
+local function recount(buf)
+  if uncounted[buf] then count_words(buf, false) end
+  uncounted[buf] = nil
+end
+-- Its tag completion reads the whole note at each key. Only do that near a tag.
+local tags = require("obsidian.completion.tags")
+local can_complete = tags.can_complete
+tags.can_complete = function(request, opts)
+  local before = request.cursor_before_line
+  if not before:find("#", 1, true) and not before:find("^%s+%-") then return false end
+  return can_complete(request, opts)
+end
+
 -- Show [@key] as (Author 2023). Only the key is replaced, so a page number or
 -- prefix stays as typed. The line being edited shows the real text.
-local cites = api.nvim_create_namespace("phd.citations")
 local labels_file = vim.fn.stdpath("cache") .. "/phd-citation-labels.json"
 local labels, asked, drawn, cite_shown = nil, {}, nil, { rows = {} }
 local function find_citations(line)
@@ -1431,16 +1830,23 @@ local function draw_citations(force)
   end
   typed = mode == "i" and place or nil
   local info = vim.fn.getwininfo(win)[1]
-  local first_row, last_row = math.max(1, info.topline - 10), info.botline + 10
-  local state = table.concat({ buf, api.nvim_buf_get_changedtick(buf), from, to, first_row, last_row }, " ")
-  if state == drawn and not force then return reflow() end
+  local first_row, last_row = math.max(1, info.topline - 10), vim.fn.line("w$", win) + 10
+  local state = table.concat({ buf, api.nvim_buf_get_changedtick(buf), from, to, first_row, last_row, info.width }, " ")
+  if state == drawn and not force then return reflow(flow_queued) end
   drawn = state
+  if linked.buf ~= buf or linked.scrolled ~= view.scrolled or linked.tick == api.nvim_buf_get_changedtick(buf) then
+    obsidian.update(buf)
+    linked.scrolled = view.scrolled
+  end
   if not labels then
     labels = vim.fn.filereadable(labels_file) == 1 and vim.json.decode(vim.fn.readfile(labels_file)[1]) or {}
   end
   local wanted, want, fenced = {}, {}, fenced_rows(buf)
+  local above = first_row > 1 and api.nvim_buf_get_lines(buf, first_row - 2, first_row - 1, false)[1] or nil
   for n, line in ipairs(api.nvim_buf_get_lines(buf, first_row - 1, last_row, false)) do
     local i = first_row + n - 1
+    if (i < from or i > to) and i > (rendered and rendered.last or 0) then dressing.draw(want, buf, i, line, above, fenced[i], info.width) end
+    above = line
     if not fenced[i] and (i < from or i > to) then
       -- Markdown and obsidian.nvim hide the brackets. Keep them, so the line
       -- reads the same while it is edited.
@@ -1749,7 +2155,11 @@ local function outline_mouse(buf)
   for _, key in ipairs({ "<LeftMouse>", "<2-LeftMouse>", "<3-LeftMouse>", "<4-LeftMouse>" }) do
     map(key, function()
       outline.pressed, outline.hit = over()
-      return outline.pressed and "" or key
+      if outline.pressed or key ~= "<LeftMouse>" then return outline.pressed and "" or key end
+      return key .. require("utils.sideways").click(function(mouse)
+        local drawn = view and mouse.winid == view.win and drawn_rows[mouse.line]
+        if drawn then return drawn.laid, drawn.indent end
+      end)
     end)
   end
   map("<LeftDrag>", function() return outline.pressed and "" or "<LeftDrag>" end)
@@ -1802,10 +2212,16 @@ local function outline_buffer()
   vim.keymap.set("n", "<leader>of", toggle_outline, { buffer = outline.buf, desc = "Hide outline" })
   outline_mouse(outline.buf)
   -- The other note shortcuts act on the note, not on this pane.
-  for key in ("oo on os ot ob oh og op oe ow ol"):gmatch("%S+") do
+  for key in ("oo on os ot oa om oW ob oh og op oe ow ol zp za zo zO zn zb zh"):gmatch("%S+") do
     vim.keymap.set("n", "<leader>" .. key, function()
       leave_outline(true)
       api.nvim_feedkeys(vim.keycode("<leader>" .. key), "m", false)
+    end, { buffer = outline.buf })
+  end
+  for key in ("<C-^> <C-o> <C-i>"):gmatch("%S+") do
+    vim.keymap.set("n", key, function()
+      leave_outline(true)
+      api.nvim_feedkeys(vim.keycode(key), "n", false)
     end, { buffer = outline.buf })
   end
   api.nvim_create_autocmd("WinEnter", { group = group, buffer = outline.buf, callback = function()
@@ -1874,10 +2290,11 @@ local function layout(resize)
   Snacks.util.wo(view.win, {
     number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0",
     fillchars = "eob: ", cursorline = false, wrap = true, linebreak = true,
-    breakindent = true, smoothscroll = true, scrolloff = 3, conceallevel = 2,
+    breakindent = true, breakindentopt = "list:-1", smoothscroll = true, scrolloff = 3, conceallevel = 2,
     winbar = "", foldenable = false, winhighlight = "NormalFloat:Normal",
   })
   vim.w[view.win].phd_writing = true
+  vim.bo[view.buf].formatlistpat = list_marks
   -- Fold the covered window to one line so each edit is highlighted once.
   if view.parent_win and api.nvim_win_is_valid(view.parent_win) then
     Snacks.util.wo(view.parent_win, { foldmethod = "expr", foldexpr = "1", foldlevel = 0, foldminlines = 0, foldenable = true })
@@ -1902,7 +2319,7 @@ end
 local function open_layout(win)
   local apply_profile = can_style_terminal()
   -- At startup the font is already on its way, and may have arrived.
-  local resizing = apply_profile and win.backdrop ~= nil and not (changed and styled_cols ~= vim.o.columns)
+  local resizing = apply_profile and win.backdrop ~= nil and font_settling()
   local opening_buf, waiting = win.buf, false
   local function reveal()
     if view == win and win:valid() then
@@ -1973,7 +2390,13 @@ local function open_layout(win)
     if view ~= win or not win:valid() or vim.v.exiting ~= vim.NIL then return end
     vim.cmd.redraw()
     terminal(true)
-    vim.defer_fn(function() if resizing and not waiting then resize() end end, 110)
+    if not resizing then return end
+    vim.defer_fn(function()
+      if view ~= win or not win:valid() or not resizing or waiting then return end
+      resizing = false
+      layout()
+      show_note()
+    end, math.max(0, 110 - math.floor((vim.uv.hrtime() - styled_at) / 1e6)))
   end)
 end
 
@@ -1981,10 +2404,14 @@ end
 -- checks on the last real window, and restore focus if it cancels the quit.
 local function quit_note(win, parent)
   if view ~= win or api.nvim_get_current_win() ~= win.win then return end
-  if #api.nvim_list_tabpages() ~= 1 or vim.fn.winlayout()[2] ~= parent then return end
+  if #api.nvim_list_tabpages() ~= 1 or vim.fn.winlayout()[2] ~= parent then
+    return vim.schedule(function() if not win:valid() and api.nvim_win_is_valid(parent) then api.nvim_win_close(parent, false) end end)
+  end
   if api.nvim_win_get_buf(parent) ~= win.buf then return end
   win.quitting = true
   api.nvim_set_current_win(parent)
+  -- An unsaved note elsewhere takes this window, and may be shorter than the cursor's row here.
+  vim.fn.winrestview({ topline = 1, lnum = 1, col = 0 })
   vim.schedule(function()
     win.quitting = nil
     if vim.v.exiting == vim.NIL and view == win and api.nvim_get_current_win() == parent then
@@ -2005,10 +2432,14 @@ local function unfold(win)
   Snacks.util.wo(win, folds)
 end
 
+-- Other views, like the code studio, can borrow the colors, font and keys.
+local borrowed = false
 local refresh_math
 local function start()
   if view or not enabled or not note() or api.nvim_win_get_config(0).relative ~= "" then return end
   if not Snacks or (Snacks.zen.win and Snacks.zen.win:valid()) then return end
+  size, borrowed = normal, false
+  if sent ~= size and can_style_terminal() then cover() end
   local parent = api.nvim_get_current_win()
   local old_cmdheight, old_footer = vim.o.cmdheight, api.nvim__ns_get(footer)
   local old_mouse, old_breakat = vim.o.mousescroll, vim.o.breakat
@@ -2084,10 +2515,12 @@ local function start()
         padded = { rows = {} }
         drawn, flowed, flow_shown, cite_shown, lent = nil, nil, { rows = {} }, { rows = {} }, {}
         vim.b[shown.buf].phd_gaps = nil
+        recount(shown.buf)
       end
       api.nvim__ns_set(footer, old_footer)
       vim.o.cmdheight = old_cmdheight
-      terminal(false)
+      -- Not if the next file wants the same look.
+      vim.schedule(function() if not view and not borrowed then terminal(false) end end)
     end,
   })
   -- Style a new note before it is ever drawn, even while a picker keeps the
@@ -2095,8 +2528,9 @@ local function start()
   if view then
     view:on("BufWinEnter", function(win)
       if view ~= win or not win:valid() or api.nvim_get_current_win() ~= win.win or not note() then return end
+      win.entering = true
       layout()
-      win.fresh = win.buf
+      win.entering, win.fresh = nil, win.buf
     end)
   end
 end
@@ -2129,8 +2563,8 @@ end
 
 -- Put what Molten shows under each cell into the exported copy. Nothing runs.
 local function add_outputs(lines)
-  if not package.loaded["output_window"] then return end
-  local outputs, notify = {}, vim.notify
+  local outputs, notify, plots = {}, vim.notify, {}
+  if not package.loaded["output_window"] then return plots end
   vim.notify = function() end
   for _, kernel in ipairs(vim.fn.MoltenRunningKernels(true)) do
     local dir = vim.fn.tempname()
@@ -2147,10 +2581,18 @@ local function add_outputs(lines)
         local image = chunk.data["image/png"] or chunk.data["image/jpeg"]
         if image then
           flush()
-          local path = ("%s/%d-%d.%s"):format(dir, i, j, chunk.data["image/png"] and "png" or "jpg")
-          local file = assert(io.open(path, "wb"))
-          file:write(vim.base64.decode((image:gsub("%s", ""))))
-          file:close()
+          local path = ("%s/%d-%d."):format(dir, i, j)
+          local function write(ext, data)
+            local file = assert(io.open(path .. ext, "wb"))
+            file:write(vim.base64.decode((data:gsub("%s", ""))))
+            file:close()
+            return path .. ext
+          end
+          if chunk.data["application/pdf"] then
+            write("pdf", chunk.data["application/pdf"])
+            table.insert(plots, path .. "png")
+          end
+          path = write(chunk.data["image/png"] and "png" or "jpg", image)
           vim.list_extend(blocks, { "", "![](" .. path .. "){.output}" })
         else
           local text = (chunk.data["text/plain"] or ""):gsub("\27%[[%d;]*m", "")
@@ -2158,7 +2600,9 @@ local function add_outputs(lines)
         end
       end
       flush()
-      if #blocks > 0 and lines[row] then
+      local from, to = cell.span.begin, cell.span["end"]
+      local deleted = from.lineno == to.lineno and from.colno == to.colno
+      if #blocks > 0 and lines[row] and not deleted then
         local indent = lines[row]:match("^%s*")
         -- Lines run one at a time each have their own output.
         outputs[row] = (outputs[row] or "") .. (table.concat(blocks, "\n") .. "\n"):gsub("\n", "\n" .. indent)
@@ -2168,6 +2612,7 @@ local function add_outputs(lines)
   -- Molten announces each save a moment later.
   vim.schedule(function() vim.notify = notify end)
   for row, output in pairs(outputs) do lines[row] = lines[row] .. "\n" .. output end
+  return plots
 end
 
 local function export()
@@ -2179,7 +2624,7 @@ local function export()
   local args = {
     "pandoc", "-", "-o", pdf, "--pdf-engine=" .. root .. "/templates/tectonic",
     "-f", "markdown+autolink_bare_uris+wikilinks_title_after_pipe+lists_without_preceding_blankline+tex_math_single_backslash-blank_before_header-blank_before_blockquote",
-    "-H", root .. "/templates/export.tex", "--resource-path", vim.fs.dirname(source) .. ":" .. root .. ":" .. vim.fn.expand("~/Zotero/styles"),
+    "-H", root .. "/templates/export.tex", "--resource-path", vim.fs.dirname(source) .. ":" .. root .. ":" .. root .. "/attachments:" .. vim.fn.expand("~/Zotero/styles"),
     "--lua-filter", root .. "/templates/links.lua",
     "-V", "geometry:tmargin=2.5cm,bmargin=2cm,lmargin=1in,rmargin=1in", "-V", "fontsize=11pt",
     "-V", "colorlinks", "-V", "linkcolor=link", "-V", "citecolor=link", "-V", "urlcolor=link",
@@ -2192,7 +2637,7 @@ local function export()
   local text = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
   -- Pandoc doesn't read ```{r} as code, but it does ```r.
   local shown = vim.split(text, "\n")
-  add_outputs(shown)
+  local plots = add_outputs(shown)
   local input = table.concat(shown, "\n"):gsub("(\n%s*[`~][`~][`~]+)%s*{(%a[%w+-]*)[^}\n]*}", "%1%2")
   -- Lists and indented text can hold code without a fence.
   if not (input:find("```") or input:find("~~~") or input:find("\n%s*\t") or input:find("\n    ")) then
@@ -2202,7 +2647,7 @@ local function export()
   local cache = vim.fn.stdpath("cache") .. "/phd-writing"
   vim.fn.mkdir(cache, "p")
   local env = { PHD_AUX = cache .. "/" .. vim.fn.sha256(source):sub(1, 16) .. ".aux" }
-  local function run()
+  local function make()
     vim.system(args, { text = true, cwd = root, stdin = input, env = env }, vim.schedule_wrap(function(result)
       if result.code == 0 then return require("phd_zotcite.beside")(pdf) end
       local message = vim.trim(result.stderr)
@@ -2212,9 +2657,23 @@ local function export()
         args[4] = "-"
         vim.list_extend(args, { "-s", "-t", "latex" })
         local tex = vim.split(vim.system(args, { text = true, cwd = root, stdin = input }):wait().stdout, "\n")
-        message = problem .. " in or just above:\n" .. (tex[tonumber(line)] or "")
+        local at = tonumber(line)
+        while at > 1 and vim.trim(tex[at] or "") == "\\]" do at = at - 1 end
+        message = problem .. " in or just above:\n" .. (tex[at] or "")
       end
-      vim.notify("Couldn't export " .. name .. "\n" .. message, vim.log.levels.ERROR)
+      local function tell() vim.notify("Couldn't export " .. name .. "\n" .. message, vim.log.levels.ERROR) end
+      if api.nvim_get_mode().mode:sub(1, 1) ~= "i" then return tell() end
+      -- The next letter typed would close the message.
+      api.nvim_create_autocmd("InsertLeave", { once = true, callback = vim.schedule_wrap(tell) })
+    end))
+  end
+  -- Lines and letters stay sharp at any zoom as PDF.
+  local function run()
+    if #plots == 0 then return make() end
+    local session = require("studio.session")
+    vim.system(vim.list_extend({ session.python, session.bridge, "vector" }, plots), { text = true }, vim.schedule_wrap(function(result)
+      for png in result.stdout:gmatch("[^\n]+") do input = input:gsub(vim.pesc(png), (png:gsub("png$", "pdf"))) end
+      make()
     end))
   end
   local keys = citations(text)
@@ -2284,7 +2743,7 @@ vim.keymap.set("n", "<leader>og", function()
       Page = { fg = t.text, bg = t.paper }, Picked = { fg = t.strong, bg = t.visual, bold = true },
       Near = { fg = t.text }, Far = { fg = t.muted }, Link = { fg = t.selection }, Lit = { fg = t.accent },
       papers = { fg = c.string }, daily = { fg = c.keyword }, concepts = { fg = c.type }, thesis = { fg = c.control },
-      homework = { fg = c.number }, commands = { fg = c.call }, missing = { fg = t.muted }, other = { fg = t.text },
+      homework = { fg = c.number }, meetings = { fg = c.regexp }, weekly = { fg = c.comment }, commands = { fg = c.call }, missing = { fg = t.muted }, other = { fg = t.text },
     },
   })
 end, { desc = "Graph of the vault" })
@@ -2363,8 +2822,6 @@ local function hold_screen()
   release:start(wait, 0, vim.schedule_wrap(show))
 end
 
--- Other views, like the code studio, can borrow the colors, font and keys.
-local borrowed = false
 local function toggle_theme()
   local name = theme == themes.light and "dark" or "light"
   theme = themes[name]
@@ -2382,17 +2839,25 @@ local function toggle_theme()
 end
 package.loaded["phd_writing"] = {
   theme = function() return theme end,
+  night = { themes.dark.paper, themes.dark.text }, code_palette = code_palette,
   toggle = toggle_theme,
-  show_fences = show_fences,
-  trees = near_trees, visible = visible, wrap = wrap,
-  look = function(on)
+  show_fences = show_fences, prepare_images = prepare_images,
+  trees = near_trees, visible = visible, wrap = wrap, hang = hang,
+  look = function(on, points)
     borrowed = on
     if view then return end
+    size = points or on and size or normal
     if on and not saved then apply_colors() end
     if not on then restore_colors() end
     if on then resend_images() end
-    if vim.v.vim_did_enter == 0 then terminal(on) else vim.schedule(function() if not view then terminal(borrowed) end end) end
+    if vim.v.vim_did_enter == 0 then terminal(on) else vim.schedule(function() if not view and (sent == size or not borrowed) then terminal(borrowed) end end) end
   end,
+  -- Another size: cover the screen as soon as a file opens, and fit once it is dressed.
+  resize = function(points)
+    size = points or normal
+    if sent ~= size and vim.v.vim_did_enter == 1 and can_style_terminal() then cover() end
+  end,
+  fit = function() if borrowed and not view and sent ~= size then terminal(true) end end,
 }
 
 local function sync()
@@ -2405,6 +2870,7 @@ local function sync()
   vim.keymap.set("n", "<leader>ow", toggle, { buffer = true, desc = "Toggle vault writing view" })
   vim.keymap.set("n", "<leader>of", toggle_outline, { buffer = true, desc = "Outline" })
   outline_mouse(api.nvim_get_current_buf())
+  require("utils.sideways").attach(0)
   vim.keymap.set("n", "<leader>op", edit_properties, { buffer = true, desc = "Edit note properties" })
   vim.keymap.set("n", "<leader>oe", export, { buffer = true, desc = "Export note to PDF" })
   vim.keymap.set("n", "<leader>ol", toggle_theme, { buffer = true, desc = "Toggle light writing view" })
@@ -2442,12 +2908,16 @@ on("VimEnter", function()
     })
     vim.wo[blank].winhighlight = "NormalFloat:Normal"
     terminal(true)
+    require("utils.meetings").sync()
     vim.cmd("Obsidian today")
     vim.schedule(function() api.nvim_win_close(blank, true) end)
   end
   sync()
 end)
 on("ColorScheme", function() color_code(vim.o.background) end)
+on("VimResized", function()
+  if changed and sent == normal and vim.uv.hrtime() - styled_at < 400e6 then font_resizes = true end
+end)
 on({ "BufWinEnter", "WinEnter" }, function(ev)
   local win = api.nvim_get_current_win()
   -- Reopening the current note jumps to the covered window. Go back.
@@ -2456,14 +2926,33 @@ on({ "BufWinEnter", "WinEnter" }, function(ev)
     api.nvim_set_current_win(view.win)
     return repaint(view.win)
   end
-  if not view or (win ~= view.win and win ~= view.parent_win) then unfold(win) end
+  if not view or (win ~= view.win and win ~= view.parent_win) then
+    unfold(win)
+    recount(api.nvim_win_get_buf(win))
+  end
 end)
 on("BufEnter", vim.schedule_wrap(sync))
 on({ "BufModifiedSet", "BufFilePost" }, function(ev)
   if view and view.buf == ev.buf then vim.schedule(draw_heading) end
 end)
+-- Step over a hidden blank line, in the direction the cursor was going.
+local stood = {}
+local function step_over()
+  local buf, row = api.nvim_get_current_buf(), vim.fn.line(".")
+  local function is_hidden(at)
+    return vim.iter(api.nvim_buf_get_extmarks(buf, flow, { at - 1, 0 }, { at - 1, 0 }, { details = true })):any(function(mark) return mark[4].conceal_lines ~= nil end)
+  end
+  if stood.buf == buf and stood.row ~= row and api.nvim_get_mode().mode == "n" and is_hidden(row) then
+    local by, last = row > stood.row and 1 or -1, api.nvim_buf_line_count(buf)
+    while is_hidden(row) and row + by >= 1 and row + by <= last do row = row + by end
+    vim.cmd("keepjumps normal! " .. row .. "G")
+  end
+  stood = { buf = buf, row = row }
+end
 on({ "CursorMoved", "CursorMovedI", "TextChanged", "TextChangedI" }, function()
+  if view and api.nvim_get_current_win() == view.win then step_over() end
   draw_properties(false)
+  if view and api.nvim_get_current_win() == view.win then skip_hidden() end
   draw_padding()
   draw_citations()
   if not view or api.nvim_get_current_win() ~= view.win then return end
@@ -2471,6 +2960,22 @@ on({ "CursorMoved", "CursorMovedI", "TextChanged", "TextChangedI" }, function()
   outline.timer:start(150, 0, vim.schedule_wrap(function() draw_outline() end))
 end)
 on("ModeChanged", function() draw_citations() end)
+-- Without a line for messages, a search that finds nothing would ask for Enter.
+on("CmdlineLeave", function()
+  local text, kind = vim.fn.getcmdline(), vim.fn.getcmdtype()
+  -- A slash inside may start an offset, as in /word/e.
+  if not view or vim.v.event.abort or text == "" or not kind:find("[/?]") or text:find(kind, 1, true) then return end
+  local ok, row = pcall(vim.fn.search, text, "nw")
+  if not ok or row > 0 then return end
+  vim.cmd("let v:event.abort = v:true")
+  vim.schedule(function() api.nvim_echo({ { "Not found: " .. text, "WarningMsg" } }, false, {}) end)
+end)
+on("WinScrolled", function(ev)
+  local win = tonumber(ev.match)
+  if not (view and win == view.win) and api.nvim_win_is_valid(win) and vim.b[api.nvim_win_get_buf(win)].obsidian_buffer then
+    obsidian.update(api.nvim_win_get_buf(win))
+  end
+end)
 on("VimLeavePre", function()
   clear_images()
   view = nil
@@ -2483,3 +2988,12 @@ on("VimResume", function()
 end)
 on({ "VimEnter", "BufEnter", "DirChanged" }, function() if not named then name_tab() end end)
 if vim.v.vim_did_enter == 1 then vim.schedule(sync) end
+
+-- These replace local functions of obsidian.nvim. If an update renames them,
+-- this fails, but everything above still works.
+local style_note, slot = inner(obsidian.update, "update_extmarks")
+line_marks, allowed = inner(style_note, "get_line_marks"), inner(style_note, "filter_excluded_marks")
+debug.setupvalue(obsidian.update, slot, style_links)
+local counter = require("obsidian.footer")
+count_words, slot = inner(counter.start, "update_footer")
+debug.setupvalue(counter.start, slot, count_later)

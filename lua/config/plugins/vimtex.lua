@@ -12,6 +12,11 @@ return {
       vim.g.vimtex_quickfix_mode = 0
       vim.env.max_print_line = "1000"
       vim.g.vimtex_complete_close_braces = 1
+      vim.g.vimtex_toc_config = { show_help = 0, show_numbers = 0, layer_status = { content = 1, label = 0, todo = 0, include = 0 } }
+      -- An unmatched bracket, as in $[0, T)$, is otherwise searched for 300 ms at every key.
+      vim.g.vimtex_delim_timeout, vim.g.vimtex_delim_insert_timeout = 50, 10
+      -- Nothing is concealed here, and these are over 1,400 patterns to try at every spot in math.
+      vim.g.vimtex_syntax_conceal = { accents = 0, cites = 0, greek = 0, math_bounds = 0, math_delimiters = 0, math_super_sub = 0, math_symbols = 0, styles = 0 }
 
       function ToggleCompiler()
         if vim.g.vimtex_compiler_method == "tectonic" then
@@ -38,7 +43,7 @@ return {
       -- tectonic does not produce, so real errors get dropped from the
       -- quickfix. pplatex understands tectonic's traditional log format.
       -- (Requires `pplatex` on PATH; installed to ~/.local/bin.)
-      if vim.fn.executable('pplatex') == 1 then vim.g.vimtex_quickfix_method = 'pplatex' end
+      if vim.g.vimtex_compiler_method == "tectonic" and vim.fn.executable('pplatex') == 1 then vim.g.vimtex_quickfix_method = 'pplatex' end
       -- Only pop the quickfix list open when there are real errors, not
       -- for warning-only builds.
       vim.g.vimtex_quickfix_open_on_warning = 0

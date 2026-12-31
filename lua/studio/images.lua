@@ -28,4 +28,9 @@ function M.place(file, width, height, done, scale, exact)
   return image
 end
 
+-- On the dark page, a plot is shown in its dark version.
+function M.themed(plot)
+  return require("phd_writing").theme().paper ~= "#ffffff" and plot.night or plot.path
+end
+
 return M

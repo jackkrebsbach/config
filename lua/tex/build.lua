@@ -31,11 +31,14 @@ local function body(text)
   return last
 end
 
--- `on` has text(), spot(), started(), shown(folder, log, piped), and unable().
+-- `on` has text(), spot(), blank(), unsure(), started(), unable(), and
+-- shown(folder, log, piped, problem).
+function M.place(tex) return fn.stdpath("cache") .. "/tex/" .. fn.sha256(tex):sub(1, 16) end
+
 function M.new(tex, on)
   local self = setmetatable({ tex = tex, root = vim.fs.dirname(tex), name = vim.fs.basename(tex), on = on }, M)
-  self.dir = fn.stdpath("cache") .. "/tex/" .. fn.sha256(tex):sub(1, 16)
-  self.map, self.store, self.inputs, self.free, self.waiting, self.sizes = self.dir .. "/fonts.map", {}, {}, {}, {}, {}
+  self.dir = M.place(tex)
+  self.map, self.store, self.inputs, self.free, self.waiting, self.sizes, self.seen = self.dir .. "/fonts.map", {}, {}, {}, {}, {}, {}
   fn.delete(self.dir .. "/png", "rf")
   self.folders = { "" }
   for folder in read(tex):gmatch("\\include%s*{([^}]+)/[^/}]*}") do table.insert(self.folders, "/" .. folder) end
@@ -62,18 +65,33 @@ function M.new(tex, on)
       \fast@graphic{pdf}{.pdf}{\Gin@base\Gin@ext}%%
     \else \fast@graphic{#1}{#2}{#3}\fi
   \else \fast@graphic{#1}{#2}{#3}\fi}
+%% Running heads set in the preamble are not part of what TeX saves.
+\ExplSyntaxOn
+\tl_new:N \g_fast_marks_tl
+\cs_new_eq:NN \fast_mark:nn \mark_insert:nn
+\cs_gset_protected:Npn \mark_insert:nn #1#2 { \tl_gput_right:Nn \g_fast_marks_tl { \fast_mark:nn {#1} {#2} } }
+\AddToHook{begindocument/before}{ \cs_gset_eq:NN \mark_insert:nn \fast_mark:nn \g_fast_marks_tl }
+\ExplSyntaxOff
 \AddToHook{begindocument/before}{%%
   \pdfmapfile{%s}%%
   \ifdefined\Gin@setfile \let\fast@graphic\Gin@setfile \let\Gin@setfile\fast@setfile \fi}
 \catcode`\@=12
 \input mylatexformat.ltx
 ]]):format(self.dir, self.dir, self.map))
+  os.remove(self.dir .. "/shown.synctex.gz")
+  -- The preamble saved last time is still good if nothing it was made from has changed.
+  self.loaded = self:local_files(self.dir .. "/preamble.fls")
+  self.key = self:preamble(read(tex))
+  self.every = fn.getftype(self.map) == "link"
+  if read(self.dir .. "/preamble.key") ~= self:origin() then self.loaded, self.key = nil, nil end
   return self
 end
 
+function M.whole(tex) return body(read(tex)) ~= nil end
+
 function M.able(tex, engine)
   local text = read(tex)
-  return engine == "-pdf" and body(text) and not vim.fs.basename(tex):find("[~#%%]")
+  return engine == "-pdf" and not vim.fs.basename(tex):find("[~#%%]")
     and not text:find("fontspec") and not text:find("minted") and not text:find("shell%-escape")
     and #vim.fs.find({ "latexmkrc", ".latexmkrc" }, { path = vim.fs.dirname(tex) }) == 0
 end
@@ -105,9 +123,18 @@ function M:preamble(text)
   return text:sub(1, body(text)) .. self:stamps(self.loaded or {})
 end
 
+function M:origin()
+  local paths = {}
+  for path in read(self.dir .. "/preamble.fls"):gmatch("INPUT (/[^\n]+)") do
+    if not vim.startswith(path, self.dir) then paths[path] = true end
+  end
+  return self.key .. read(self.dir .. "/fast.tex") .. self:stamps(vim.fn.sort(vim.tbl_keys(paths)))
+end
+
 -- Load the preamble and save TeX's state right after it.
 function M:prepare(done)
   self:drop()
+  os.remove(self.dir .. "/preamble.key")
   self:all_fonts()
   local source = self.dir .. "/" .. self.name
   write(source, self.text)
@@ -123,7 +150,9 @@ function M:prepare(done)
       return self:finish()
     end
     self.loaded = self:local_files(self.dir .. "/preamble.fls")
+    self:look(self.loaded)
     self.key = self:preamble(self.text)
+    write(self.dir .. "/preamble.key", self:origin())
     done()
   end)
 end
@@ -134,12 +163,12 @@ function M:start(prefix)
   if not slot then return end
   for path, text in pairs(self.store) do write(slot .. "/" .. path, text) end
   os.remove(slot .. "/main.log")
-  local job = { slot = slot, prefix = prefix, piped = slot .. "/" .. self.name, stamps = self:stamps(self.inputs), finish = function() end }
+  local job = { slot = slot, prefix = prefix, store = self.store, piped = slot .. "/" .. self.name, stamps = self:stamps(self.inputs), finish = function() end }
   job.pipe = uv.new_pipe()
   job.pipe:open(uv.fs_open(job.piped, uv.constants.O_RDWR + uv.constants.O_NONBLOCK, 0))
   job.process = vim.system({
     "pdflatex", "-fmt=preamble", "-no-parse-first-line", "-recorder", "-interaction=nonstopmode", "-file-line-error",
-    "-synctex=1", "-output-directory=" .. slot, "-jobname=main",
+    "-synctex=-1", "-output-directory=" .. slot, "-jobname=main",
   }, { cwd = self.root, env = vim.tbl_extend("force", env, { TEXFORMATS = self.dir .. ":" }), stdin = '"' .. job.piped .. '"\n' }, vim.schedule_wrap(function()
     if not job.pipe:is_closing() then job.pipe:close() end
     job.over = true
@@ -160,7 +189,7 @@ end
 function M:pick()
   local best
   for _, job in ipairs(self.waiting) do
-    if not job.over and vim.startswith(self.text, job.prefix) and (#job.prefix <= body(self.text) or job.stamps == self:stamps(self.inputs))
+    if not job.over and job.store == self.store and vim.startswith(self.text, job.prefix) and (#job.prefix <= body(self.text) or job.stamps == self:stamps(self.inputs))
       and (not best or #job.prefix > #best.prefix) then best = job end
   end
   for i, job in ipairs(self.waiting) do if job == best then table.remove(self.waiting, i) end end
@@ -173,7 +202,7 @@ function M:reach()
   local at = self.on.spot(text) or first
   if at <= first then return text:sub(1, first) end
   local cut = first
-  for blank in text:sub(1, at):gmatch("\n[ \t]*\n()") do if blank > cut then cut = blank - 1 end end
+  for blank in text:sub(1, at - 1):gmatch("\n[ \t]*\n()") do if blank > cut then cut = blank - 1 end end
   return text:sub(1, cut)
 end
 
@@ -193,10 +222,7 @@ function M:ready()
   for prefix, count in pairs(wanted) do
     for _ = kept[prefix] + 1, count do
       local job = self:start(prefix)
-      if job then
-        job.store = self.store
-        table.insert(self.waiting, job)
-      end
+      if job then table.insert(self.waiting, job) end
     end
   end
 end
@@ -216,27 +242,28 @@ function M:all_fonts()
 end
 
 function M:used_fonts(log)
-  local used, lines = {}, {}
-  for name in log:gmatch("([^/<>{}%s]+%.[pto][ft][bafc])[>%s]") do used[name] = true end
-  for line in io.lines(self.full) do
-    local name = line:match("<%[?([^%s<]+%.[pto][ft][bafc])")
-    -- Common math and text fonts are kept too, so new symbols don't cost anything.
-    if name and (used[name] or name:find("^cm%a+%d+%.pfb") or name:find("^ms[ab]m%d+%.pfb") or name:find("^eu%a+%d+%.pfb") or name:find("^rsfs%d+%.pfb")) then table.insert(lines, line) end
-  end
+  -- Common math and text fonts are kept too, so new symbols don't cost anything.
+  local names = { "cm[a-z]+[0-9]+[.]pfb", "ms[ab]m[0-9]+[.]pfb", "eu[a-z]+[0-9]+[.]pfb", "rsfs[0-9]+[.]pfb" }
+  for name in log:gmatch("([^/<>{}%s]+%.[pto][ft][bafc])[>%s]") do table.insert(names, (name:gsub("%.", "[.]"))) end
+  local lines = vim.system({ "grep", "-E", "<\\[?(" .. table.concat(names, "|") .. ")", uv.fs_readlink(self.map) }, { env = { LC_ALL = "C" } }):wait().stdout
   os.remove(self.map)
-  write(self.map, table.concat(lines, "\n") .. "\n")
+  write(self.map, lines)
   self.every = false
 end
 
--- What the next pass reads back: labels, contents, slide lists, references.
+-- What the next pass reads back: labels, contents, lists, references.
+local kept = {}
+for kind in ("aux toc lof lot loa lol tdo thm out nav snm bbl"):gmatch("%a+") do kept[kind] = true end
 function M:notes(slot)
   local all = {}
   for path in vim.fs.dir(slot, { depth = 4 }) do
-    if path:find("%.aux$") or path:find("^main%.[tln]o[cft]$") or path:find("^main%.out$") or path:find("^main%.nav$") or path:find("^main%.snm$") or path:find("^main%.bbl$") then all[path] = read(slot .. "/" .. path) end
+    if kept[path:match("%.(%a+)$")] then all[path] = read(slot .. "/" .. path) end
   end
   return all
 end
 
+-- Only BibTeX writes the bibliography. One that comes out empty, say because its
+-- name is half typed, doesn't replace the last good one.
 function M:bibliography(slot, notes, done)
   local bcf, key, command, files = read(slot .. "/main.bcf"), "", nil, {}
   if bcf ~= "" then
@@ -255,11 +282,18 @@ function M:bibliography(slot, notes, done)
     end
   end
   self.bibs = files
+  self:look(files)
   key = key .. self:stamps(files)
-  if not command or key == self.cited then return done(false) end
-  self.cited = key
+  notes["main.bbl"] = self.store["main.bbl"]
+  if not command or key == self.cited then return done() end
   -- BibTeX refuses the long log lines TeX is given, and hidden folders like ~/.cache.
-  self:run(command, function() done(true) end, { max_print_line = "79", openout_any = "a" })
+  self:run(command, function()
+    local made, log = read(slot .. "/main.bbl"), read(slot .. "/main.blg")
+    self.cited = key
+    self.problem = log:match("\n(I [^\n]+)") or log:match("\n([^\n]+%-%-%-line %d[^\n]+)") or log:match("ERROR %- ([^\n]+)")
+    if made ~= "" then notes["main.bbl"] = made end
+    done()
+  end, { max_print_line = "79", openout_any = "a" })
 end
 
 -- Figures are decoded once instead of on every pass.
@@ -295,21 +329,25 @@ function M:pass(count)
       return self:pass(count)
     end
     if self.every then self:used_fonts(log) self:drop() end
-    local written = log:find("Output written on", 1, true)
-    self.on.shown(written and job.slot, job.slot .. "/main.log", job.piped)
-    if not written then return self:finish() end
+    local written, problem = log:find("Output written on", 1, true), self.problem
+    local function show() self.on.shown(written and job.slot, job.slot .. "/main.log", job.piped, self.problem) end
+    if not written then show() return self:finish() end
     self.inputs = self:local_files(job.slot .. "/main.fls")
+    self:look(self.inputs)
     self:figures()
+    -- Question marks that the next pass fills in aren't worth showing.
+    local open = log:find("There were undefined", 1, true) and not self.on.blank()
+    if not open then show() end
     local after = self:notes(job.slot)
-    if self.again and vim.deep_equal(before, after) then return self:finish() end
-    self:bibliography(job.slot, after, function(cited)
-      if cited then after = self:notes(job.slot) end
+    self:bibliography(job.slot, after, function()
       local same = vim.deep_equal(before, after)
       if not same then
         self.store = after
         for path, text in pairs(after) do write(self.dir .. "/notes/" .. path, text) end
       end
-      if same or self.again or count == 4 then return self:finish() end
+      local last = same or count == 4 or self:changed()
+      if last and (open or problem ~= self.problem) then show() end
+      if last then return self:finish() end
       self:pass(count + 1)
     end)
   end
@@ -325,7 +363,7 @@ function M:pass(count)
       timer:close()
     end)
   end
-  if count == 1 and self.key then self:ready() end
+  if job.prefix ~= "" then self:ready() end
 end
 
 function M:stop()
@@ -336,35 +374,42 @@ end
 -- The pane's own copy, with the positions that belong to it.
 function M:keep(slot)
   uv.fs_copyfile(slot .. "/main.pdf", self.dir .. "/shown.pdf")
-  uv.fs_copyfile(slot .. "/main.synctex.gz", self.dir .. "/shown.synctex.gz")
+  uv.fs_copyfile(slot .. "/main.synctex", self.dir .. "/shown.synctex")
   return self.dir .. "/shown.pdf"
 end
 
+-- The files the paper is made of, as they were when this build first saw them.
+function M:look(paths)
+  for _, path in ipairs(paths or {}) do self.seen[path] = self.seen[path] or stamp(path) end
+end
+function M:touched()
+  for path, was in pairs(self.seen) do if stamp(path) ~= was then return true end end
+  return false
+end
+function M:changed() return self.on.text() ~= self.text or self:touched() end
+
 function M:finish()
   self.busy = false
-  self.watched = self:watch()
-  if self.again then return self:build() end
+  if self:changed() or self.on.unsure() then return self:build() end
   if self.key then self:ready() end
 end
 
-function M:build(anyway)
-  if self.busy then self.again = true return end
+function M:build()
+  if self.busy then return end
   local text = self.on.text()
-  if not body(text) or not anyway and text == self.built and self.watched == self:watch() then return end
+  if not body(text) or text == self.built and not self:touched() and not self.on.unsure() then return end
   self.built = text
   self:figures()
-  self.busy, self.again, self.text = true, false, text
-  self.watched = self:watch()
+  self.busy, self.text, self.seen = true, text, {}
+  self:look(self.inputs) self:look(self.bibs) self:look(self.loaded)
   self.on.started()
   if self.key and self.key == self:preamble(text) then return self:pass(1) end
   self:prepare(function() self:pass(1) end)
 end
 
-function M:watch() return self:stamps(self.inputs) .. self:stamps(self.bibs or {}) .. self:stamps(self.loaded or {}) end
-
 -- A figure or bibliography changed on disk.
 function M:poll()
-  if self.busy or not self.key or self.watched == self:watch() then return end
+  if self.busy or not self.key or not self:touched() then return end
   self:build()
 end
 

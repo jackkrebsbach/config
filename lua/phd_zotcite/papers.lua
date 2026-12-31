@@ -51,6 +51,20 @@ function M.open(key)
   end)
 end
 
+-- Telescope closes in insert mode, with the cursor one further. In a citation, add to it.
+local function cite(key)
+  local insert = api.nvim_get_mode().mode == "i"
+  local row, col = unpack(api.nvim_win_get_cursor(0))
+  local at = insert and col or col + 1
+  for first, last in api.nvim_get_current_line():gmatch("()%[[^%[%]]*@[^%[%]]*()%]") do
+    if at >= first and at <= last then
+      api.nvim_win_set_cursor(0, { row, last - 1 })
+      return api.nvim_put({ "; @" .. key }, "c", false, true)
+    end
+  end
+  api.nvim_put({ "[@" .. key .. "]" }, "c", not insert, true)
+end
+
 local function show(rows)
   local actions, state = require("telescope.actions"), require("telescope.actions.state")
   local display = require("telescope.pickers.entry_display").create({
@@ -96,7 +110,7 @@ local function show(rows)
       map({ "i", "n" }, "<C-o>", on(function(row)
         request("pdf", row.key, function(files) if files then M.pdf(files) end end)
       end))
-      map({ "i", "n" }, "<C-e>", on(function(row) api.nvim_put({ "[@" .. row.key .. "]" }, "c", true, true) end))
+      map({ "i", "n" }, "<C-e>", on(function(row) cite(row.key) end))
       return true
     end,
   }):find()

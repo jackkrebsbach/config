@@ -116,6 +116,15 @@ local function open(win) return win and api.nvim_win_is_valid(win) end
 
 function M.current() return panes.session end
 
+-- Resizing the editor would scroll its text.
+local function steady(action)
+  local win = panes.editor
+  if not open(win) then return action() end
+  local view = api.nvim_win_call(win, vim.fn.winsaveview)
+  action()
+  if open(win) then api.nvim_win_call(win, function() vim.fn.winrestview(view) end) end
+end
+
 -- Quick runs finish before this, so nothing flashes.
 local function slow(s) return s.status == "busy" and vim.uv.hrtime() - s.since > 0.19e9 end
 
@@ -146,7 +155,7 @@ local function draw_plot(s)
   if not open(win) then return end
   local cols, rows = api.nvim_win_get_width(win), api.nvim_win_get_height(win) - 1
   if not plot then return end
-  s.placed = images.place(plot.path, cols - 4, rows - 1, function(lines, width)
+  s.placed = images.place(images.themed(plot), cols - 4, rows - 1, function(lines, width)
     if s.plots[s.at] ~= plot or panes.tab ~= "plots" then return end
     local pad = (" "):rep(math.floor((cols - width) / 2))
     local shown = {}
@@ -223,7 +232,7 @@ function M.float(lines, title, lang)
   })
   vim.wo[win].wrap = false
   if lang then vim.treesitter.start(buf, lang) end
-  for _, key in ipairs({ "q", "<Esc>" }) do vim.keymap.set("n", key, "<cmd>close<CR>", { buffer = buf, nowait = true }) end
+  for _, key in ipairs({ "q", "<Esc>", "<leader>ro" }) do vim.keymap.set("n", key, "<cmd>close<CR>", { buffer = buf, nowait = true }) end
   return win, buf
 end
 
@@ -234,7 +243,7 @@ function M.zoom()
   local width, height = images.size(plot.path, vim.o.columns - 8, vim.o.lines - 6)
   local win, buf = M.float(vim.fn["repeat"]({ "" }, height), "Plot " .. s.at .. " of " .. #s.plots)
   api.nvim_win_set_config(win, { relative = "editor", width = width, height = height, row = (vim.o.lines - height) / 2 - 1, col = (vim.o.columns - width) / 2 })
-  local image = images.place(plot.path, width, height, function(lines)
+  local image = images.place(images.themed(plot), width, height, function(lines)
     if not api.nvim_buf_is_valid(buf) then return end
     for i, line in ipairs(lines) do
       if i <= height then api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { id = i, virt_text = line, virt_text_pos = "overlay" }) end
@@ -260,7 +269,8 @@ local function save_plot(s)
     path = vim.fs.normalize(path)
     if vim.uv.fs_stat(path) and vim.fn.confirm(path .. " exists. Replace it?", "&Yes\n&No", 2) ~= 1 then return end
     local ok, err = vim.uv.fs_copyfile(plot.path, path)
-    vim.notify(ok and "Saved " .. path or err, ok and vim.log.levels.INFO or vim.log.levels.ERROR)
+    -- The line the path was typed on is cleared first, and a message with it.
+    vim.defer_fn(function() vim.notify(ok and "Saved " .. path or err, ok and vim.log.levels.INFO or vim.log.levels.ERROR) end, 50)
   end)
 end
 
@@ -298,6 +308,8 @@ function M.new(opts)
     map(buf, { "n", "i" }, "<C-\\>", M.switch, "Back to the script")
     map(buf, "n", "<leader>rc", M.switch, "Back to the script")
     map(buf, "n", "<leader>rs", M.hide, "Hide the panes")
+    map(buf, "n", "<leader>ri", function() M.interrupt(s) end, "Interrupt")
+    map(buf, "n", "<leader>rx", function() M.restart(s) end, "Restart kernel")
     map(buf, "n", "<leader>rv", function() M.side(s, "variables") end, "Variables")
     map(buf, "n", "<leader>rp", function() M.side(s, "plots") end, "Plots")
     map(buf, "n", "<leader>rP", M.zoom, "Enlarge the plot")
@@ -334,6 +346,11 @@ function M.new(opts)
     api.nvim_buf_set_text(s.input, row - 1, col, row - 1, col, { "", indent })
     api.nvim_win_set_cursor(panes.input, { row + 1, #indent })
   end
+  -- A busy kernel can't say whether the code is complete.
+  local function unfinished(code)
+    if s.lang == "python" and code:match("[^\n]*$"):find("^%s+%S") or code:find(":%s*$") then return true end
+    return vim.treesitter.get_string_parser(code, s.lang):parse()[1]:root():has_error()
+  end
   local asking, again
   local function submit()
     if asking then again = true return end
@@ -345,6 +362,8 @@ function M.new(opts)
       M.run(s, code:gsub("%s+$", ""), { keep = true })
     end
     local whole = vim.fn.line(".") == vim.fn.line("$") and vim.fn.getline("."):find("^%s*$") and vim.fn.line("$") > 1
+    if s.lang == "r" and vim.fn.getline("."):sub(vim.fn.col(".")):find("^}") then return newline() end
+    if s.status ~= "idle" and not whole and unfinished(code) then return newline() end
     if s.status ~= "idle" or whole then return go() end
     asking = true
     M.ask(s, { op = "whole", code = code }, function(reply)
@@ -403,7 +422,7 @@ function M.fit_input()
   local s, rows = panes.session, api.nvim_win_text_height(panes.input, {}).all
   M.hint(s)
   if api.nvim_win_get_height(panes.input) == math.min(rows, 12) + 2 then return end
-  api.nvim_win_set_height(panes.input, math.min(rows, 12) + 2)
+  steady(function() api.nvim_win_set_height(panes.input, math.min(rows, 12) + 2) end)
   if rows <= 12 then api.nvim_win_call(panes.input, function() vim.fn.winrestview({ topline = 1 }) end) end
   follow(s)
 end
@@ -436,7 +455,7 @@ M.look = look
 local function dress()
   if open(panes.side) then
     look(panes.side, "%{%v:lua.require'studio.session'.side_bar()%}")
-    vim.wo[panes.side].wrap = false
+    vim.wo[panes.side].wrap, vim.wo[panes.side].winfixwidth = false, true
   end
   if not open(panes.console) then return end
   look(panes.console, "%{%v:lua.require'studio.session'.console_bar()%}")
@@ -445,7 +464,7 @@ local function dress()
   vim.wo[panes.console].statusline = "%#StudioBar# "
   vim.wo[panes.console].statuscolumn = " "
   M.shade()
-  vim.wo[panes.input].winfixheight = true
+  vim.wo[panes.input].winfixheight, vim.wo[panes.console].winfixheight = true, true
   vim.wo[panes.input].statuscolumn = "%{%v:lua.require'studio.session'.prompt()%}"
 end
 
@@ -476,10 +495,12 @@ function M.show(s)
   if open(panes.console) then panes.session = s return end
   if not editor() then return end
   M.swap(s)
-  panes.console = api.nvim_open_win(s.console, false, { split = "below", win = -1, height = 4 })
-  panes.input = api.nvim_open_win(s.input, false, { split = "below", win = panes.console, height = 3 })
-  dress()
-  M.fit()
+  steady(function()
+    panes.console = api.nvim_open_win(s.console, false, { split = "below", win = -1, height = 4 })
+    panes.input = api.nvim_open_win(s.input, false, { split = "below", win = panes.console, height = 3 })
+    dress()
+    M.fit()
+  end)
 end
 
 -- Open plots or variables on the right, or close them when they are showing.
@@ -509,10 +530,13 @@ end
 
 local function close(names)
   local inside = vim.b.studio_pane
-  for _, name in ipairs(names) do
-    if open(panes[name]) then api.nvim_win_close(panes[name], true) end
-    panes[name] = nil
-  end
+  steady(function()
+    for _, name in ipairs(names) do
+      local win = panes[name]
+      panes[name] = nil
+      if open(win) then api.nvim_win_close(win, true) end
+    end
+  end)
   if inside and open(panes.editor) then api.nvim_set_current_win(panes.editor) end
 end
 
@@ -525,6 +549,12 @@ function M.hide_console()
   close({ "input", "console" })
   M.draw_side()
 end
+
+-- The console and the line to type on close together.
+api.nvim_create_autocmd("WinClosed", { group = api.nvim_create_augroup("StudioConsole", {}), callback = function(ev)
+  local win = tonumber(ev.match)
+  if win == panes.console or win == panes.input then vim.schedule(function() if open(panes.editor) then M.hide_console() end end) end
+end })
 
 function M.hide()
   drop_plot()
@@ -566,6 +596,23 @@ function M.evict(buf)
   end
 end
 
+-- The panes go when another kind of file takes the editor's place, and come back
+-- with the notebook or script.
+local aside
+function M.leave()
+  if not M.is_open() or vim.bo.buftype ~= "" or api.nvim_win_get_config(0).relative ~= "" and not vim.w.phd_writing then return end
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do if vim.b[api.nvim_win_get_buf(win)].studio then return end end
+  aside = { console = open(panes.console), side = open(panes.side) and panes.tab }
+  M.hide()
+end
+function M.back(s)
+  local was = aside
+  aside = nil
+  if not was then return end
+  if was.console then M.show(s) end
+  if was.side and not open(panes.side) then M.side(s, was.side) end
+end
+
 function M.is_open() return open(panes.console) or open(panes.side) end
 function M.console_open() return open(panes.console) end
 
@@ -602,9 +649,9 @@ local function add_plot(s, ev)
   local last = s.plots[#s.plots]
   if last and (last.path == ev.path or ev.figure and last.figure == ev.figure) then
     if last.path == ev.path then return end
-    last.path = ev.path
+    last.path, last.night = ev.path, ev.night
   else
-    table.insert(s.plots, { path = ev.path, figure = ev.figure })
+    table.insert(s.plots, { path = ev.path, night = ev.night, figure = ev.figure })
   end
   s.at = #s.plots
   if panes.session == s then M.draw_side() end
@@ -623,12 +670,10 @@ function on.begin(s, ev)
   if run.on then run.on(ev) end
 end
 function on.output(s, ev)
-  local run = s.runs[ev.id]
+  local run, last = s.runs[ev.id], s.plots[#s.plots]
+  if ev.kind == "image" and s.lang == "r" then ev.figure = run.redraw and last and last.figure or {} end
   if run.on then run.on(ev) end
-  if ev.kind == "image" then
-    if run.redraw and s.plots[#s.plots] then ev.figure = s.plots[#s.plots].figure or {} s.plots[#s.plots].figure = ev.figure end
-    return add_plot(s, ev)
-  end
+  if ev.kind == "image" then return add_plot(s, ev) end
   if run.echo == false then return end
   if ev.kind == "error" then
     s.partial, s.printed = nil, true
@@ -667,8 +712,10 @@ function M.start(s)
   status(s, "starting")
   local rest = ""
   s.job = vim.fn.jobstart({ python, bridge, "kernel", vim.json.encode({
-    lang = s.lang, kernel = s.kernel, python = s.python, cwd = s.cwd, path = s.path, rich = s.rich, width = open(panes.console) and api.nvim_win_get_width(panes.console) - 2 or 90,
+    lang = s.lang, kernel = s.kernel, python = s.python, cwd = s.cwd, path = s.path, rich = s.rich, night = require("phd_writing").night, width = open(panes.console) and api.nvim_win_get_width(panes.console) - 2 or 90,
   }) }, {
+    -- Neovim doesn't wait for it on exit. It stops the kernel itself once its input closes.
+    detach = true,
     on_stdout = function(_, data)
       data[1] = rest .. data[1]
       rest = table.remove(data)

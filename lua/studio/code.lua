@@ -3,6 +3,7 @@ local M = {}
 local api = vim.api
 
 local function marker(line, lang)
+  if line:byte() ~= 35 then return end
   local title = line:match("^#%s?%%%%+%s*(.*)$")
   if title then return title end
   if lang == "r" then return line:match("^#+%s*(.-)%s*[-=#][-=#][-=#][-=#]+%s*$") end

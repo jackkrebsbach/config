@@ -22,7 +22,10 @@ local function attach(buf)
   -- obsidian.nvim maps Enter again each time a note is entered.
   vim.keymap.set("n", "<CR>", function()
     local key = cited()
-    if not key then return require("obsidian.actions").smart_action() end
+    if not key then
+      vim.schedule(vim.cmd.nohlsearch)
+      return require("obsidian.actions").smart_action()
+    end
     vim.schedule(function() papers.open(key) end)
     return ""
   end, { expr = true, buffer = buf, desc = "Open citation, link or checkbox" })

@@ -78,21 +78,21 @@ function M.score(word, label, swap)
   return best
 end
 
--- Is this Python, in a script, a notebook, the console or a note's cell?
-function M.python(buf)
+-- Python or R, in a script, a notebook, the console or a note's cell.
+function M.lang(buf)
   local ft = vim.bo[buf].filetype
-  if ft == "python" then return true end
+  if ft == "python" or ft == "r" then return ft end
   if ft == "studio_input" then
     local s = require("studio.session").current()
-    return s ~= nil and s.lang == "python"
+    return s and s.lang
   end
-  if ft ~= "markdown" then return false end
+  if ft ~= "markdown" or buf ~= vim.api.nvim_get_current_buf() then return end
   for row = vim.api.nvim_win_get_cursor(0)[1] - 1, 1, -1 do
     local line = vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1]
-    if line:find("^%s*```") then return line:find("^%s*```+%s*{?py") ~= nil end
+    if line:find("^%s*```") then return line:find("^%s*```+%s*{?py") and "python" or line:find("^%s*```+%s*{?[rR]%f[^%w]") and "r" or nil end
   end
-  return false
 end
+function M.python(buf) return M.lang(buf) == "python" end
 
 local function before(a, b)
   if a.vs.priority ~= b.vs.priority then return a.vs.priority > b.vs.priority end

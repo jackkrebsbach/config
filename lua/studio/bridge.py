@@ -1,5 +1,5 @@
 """Jupyter kernels and notebook files for the Neovim studio, as JSON lines."""
-import asyncio, base64, hashlib, html, json, os, re, signal, subprocess, sys, time, uuid
+import base64, contextlib, hashlib, html, json, os, re, sys, time
 
 CACHE = os.path.expanduser("~/.cache/nvim/studio")
 IMAGES = {"image/png": "png", "image/jpeg": "jpg", "image/svg+xml": "svg"}
@@ -10,7 +10,7 @@ def _load():
     m = types.ModuleType("_studio")
     exec(SOURCE, m.__dict__)
     sys.modules["_studio"] = m
-    m.setup(PATH)
+    m.setup(PATH, NIGHT)
 _load()
 del _load, sys, types
 '''
@@ -18,6 +18,12 @@ PYTHON_SOURCE = r'''
 import json, reprlib, sys, types
 short = reprlib.Repr()
 short.maxstring = short.maxother = 80
+
+def fresh(*_):
+    """Single lines keep their figure open. A whole cell starts without it."""
+    b = sys.modules.get("matplotlib_inline.backend_inline")
+    if b and get_ipython().kernel.get_parent().get("metadata", {}).get("studio_keep") is False:
+        b.Gcf.destroy_all()
 
 def figures(*_):
     """Tag each figure, and redraw the ones a single line changed."""
@@ -36,9 +42,54 @@ def figures(*_):
                 b.show._to_draw.append(fig)
                 b.show._draw_called = True
 
-def setup(path):
-    ip = get_ipython()
+PARTS = ("_color", "_facecolor", "_edgecolor", "_hatch_color", "_gapcolor", "_markerfacecolor", "_markerfacecoloralt", "_markeredgecolor",
+    "_facecolors", "_edgecolors", "_facecolor3d", "_edgecolor3d")
+
+def night(draw, fig, paper, ink):
+    """The figure again for a dark page. Blacks, whites and grays trade places, and data colors stay."""
+    import numpy as np
+    from matplotlib.colors import is_color_like, to_rgba, to_rgba_array
+    if min(to_rgba(fig.get_facecolor())[:3]) < 0.8:
+        return None
+    paper, ink = np.array(to_rgba(paper))[:3], np.array(to_rgba(ink))[:3]
+
+    def swap(value):
+        if value is None or isinstance(value, str) and (value == "none" or not is_color_like(value)):
+            return value
+        rgba = to_rgba_array(value).copy()
+        for c in rgba:
+            if c[:3].max() - c[:3].min() < 0.1:
+                c[:3] = ink + (paper - ink) * c[:3]
+            else:
+                c[:3] += (1 - c[:3]) * max(0, 0.25 - c[:3] @ (0.2126, 0.7152, 0.0722))
+        return rgba if getattr(value, "ndim", 1) == 2 else tuple(rgba[0])
+
+    # Laying it out again could move things in the figure itself.
+    artists, changed = fig.findobj(), [(fig, "_layout_engine", fig.__dict__["_layout_engine"])]
+    fig.__dict__["_layout_engine"] = None
+    for a in list(artists):
+        artists += [getattr(a, name) for name in ("_bbox_patch", "arrow_patch", "pane", "gridlines") if getattr(a, name, None) is not None]
+    try:
+        for a in artists:
+            for name in PARTS if getattr(a, "_A", None) is None else ():
+                if name in a.__dict__:
+                    changed.append((a, name, a.__dict__[name]))
+                    a.__dict__[name] = swap(a.__dict__[name])
+        return draw()[0]
+    finally:
+        for a, name, value in reversed(changed):
+            a.__dict__[name] = value
+
+def setup(path, colors):
+    from IPython.core import pylabtools
+    ip, retina = get_ipython(), pylabtools.retina_figure
+    def both(fig, **options):
+        drawn = retina(fig, **options)
+        return drawn and (drawn[0], {**drawn[1], "studio_night": night(lambda: retina(fig, **options), fig, *colors)})
+    if colors:
+        pylabtools.retina_figure = both
     globals()["get_ipython"] = lambda: ip
+    ip.events.register("pre_run_cell", fresh)
     ip.events.register("post_execute", figures)
     ip.run_line_magic("config", "InlineBackend.figure_formats = ['retina']")
     if path and path not in sys.path:
@@ -152,8 +203,9 @@ def suggest(before, after):
             return []
         if frame(v):
             found += [{"label": str(k), "kind": 5, "sortText": "0" + str(k), "detail": "column"} for k in columns(v) if str(k).isidentifier()]
+        listed = {item["label"] for item in found}
         for name in dir(v):
-            if name.startswith("_") and not attribute[2].startswith("_"):
+            if name in listed or name.startswith("_") and not attribute[2].startswith("_"):
                 continue
             static = inspect.getattr_static(type(v), name, None)
             if isinstance(static, property):
@@ -233,21 +285,72 @@ local({
 
 
 def emit(**event):
-    sys.stdout.write(json.dumps(event) + "\n")
-    sys.stdout.flush()
+    # Neovim may be gone already. The kernel still has to be shut down.
+    with contextlib.suppress(BrokenPipeError):
+        sys.stdout.write(json.dumps(event) + "\n")
+        sys.stdout.flush()
 
 
 def text(value):
     return "".join(value) if isinstance(value, list) else value
 
 
-def shown(output):
+def recolor(source, target, paper, ink):
+    """The same swap for a finished picture. Only for lines and points on white, since a photo or heat map would lose its colors."""
+    import numpy as np
+    from PIL import Image
+    image = Image.open(source).convert("RGBA")
+    rgb = np.asarray(Image.alpha_composite(Image.new("RGBA", image.size, "white"), image).convert("RGB"), dtype=np.float32) / 255
+    white, top = rgb.min(2, keepdims=True), rgb.max(2, keepdims=True)
+    colored = top - white > 0.15
+    if (white > 0.9).mean() < 0.4 or colored.mean() > 0.1 or (~colored & (white > 0.12) & (white < 0.88)).mean() > 0.1:
+        return os.link(source, target)
+    paper, ink = (np.array([int(c[i:i + 2], 16) for i in (1, 3, 5)], dtype=np.float32) / 255 for c in (paper, ink))
+    out = white * paper + (rgb - white) + (1 - top) * ink
+    Image.fromarray((out.clip(0, 1) * 255).round().astype("uint8")).save(target, compress_level=1)
+
+
+def vector(png):
+    """Whether a plot is better as PDF. Heat maps get thin seams there, and very many points make it slow to open."""
+    from PIL import Image
+    if os.path.getsize(png[:-3] + "pdf") > 2e6:
+        return False
+    counts = sorted((n for n, _ in Image.open(png).convert("RGB").getcolors(1 << 24)), reverse=True)
+    return sum(counts[:8]) > 0.92 * sum(counts)
+
+
+def explain(output):
+    """An error's name and message, the lines of the user's own code it passed through, and how many other steps there were."""
+    parts = [re.sub(r"\x1b\[[\d;]*m", "", l) for l in output["traceback"]]
+    name, message = output["ename"], output["evalue"].strip()
+    if name == "ERROR":
+        syntax = re.match(r"Error in parse\(text = input\): <text>:(\d+):\d+: (.*)", message)
+        if syntax:
+            return {"name": "Error", "message": syntax[2], "frames": [{"cell": 0, "line": int(syntax[1])}], "more": 0}
+        name, _, message = message.partition(": ")
+        return {"name": name, "message": message.strip(), "frames": [], "more": max(0, len(parts) - 1)}
+    if any(l.startswith("Traceback") for l in parts):
+        parts = "".join(parts).replace("\n  File ", "\n\0File ").replace("\n  Cell ", "\n\0Cell ").split("\0")
+    first = max((i for i, l in enumerate(parts) if "Traceback (most recent call last)" in l), default=0)
+    frames, more = [], 0
+    for part in parts[first:]:
+        cell = re.match(r"\s*Cell In\[(\d+)\], line (\d+)(?:, in ([\w.<>]+))?.*\n", part)
+        code = cell and (re.search(r"^-+> *\d+ (.*)", part, re.M) or re.match(r" *(.*)", part[cell.end():]))
+        if cell:
+            frames.append({"cell": int(cell[1]), "line": int(cell[2]), "within": cell[3], "code": code[1].strip()})
+        more += bool(re.match(r"\s*File ", part))
+    if "Syntax" in name or name in ("IndentationError", "TabError"):
+        message = re.sub(r"\s*\([^()]*, line \d+\)$", "", message)
+    return {"name": name, "message": message, "frames": frames, "more": more}
+
+
+def shown(output, colors=None):
     """What to draw for one notebook output."""
     kind = output["output_type"]
     if kind == "stream":
         return {"kind": "text", "text": text(output["text"])}
     if kind == "error":
-        return {"kind": "error", "text": "\n".join(l for l in output["traceback"] if not re.fullmatch(r"(\x1b\[[\d;]*m|-)+", l)) or f"{output['ename']}: {output['evalue']}"}
+        return {"kind": "error", "text": "\n".join(l for l in output["traceback"] if not re.fullmatch(r"(\x1b\[[\d;]*m|-)+", l)) or f"{output['ename']}: {output['evalue']}", "error": explain(output)}
     data = output["data"]
     for mime, ext in IMAGES.items():
         if mime in data:
@@ -257,12 +360,20 @@ def shown(output):
             if not os.path.exists(path):
                 with open(path, "wb") as f:
                     f.write(raw)
-            return {"kind": "image", "path": path, "figure": (output.get("metadata") or {}).get("studio_figure")}
+            metadata, night = output.get("metadata") or {}, path[:-len(ext)] + "night.png"
+            drawn = metadata.get(mime, {}).get("studio_night")
+            if drawn:
+                with open(night, "wb") as f:
+                    f.write(base64.b64decode(drawn))
+            elif colors and ext != "svg" and not os.path.exists(night):
+                recolor(path, night, *colors)
+            return {"kind": "image", "path": path, "night": night if os.path.exists(night) else None, "figure": metadata.get("studio_figure")}
     plain = data.get("text/plain") or data.get("text/markdown")
     if not plain and "text/html" in data:
         plain = re.sub(r"\s*</tr>\s*", "\n", text(data["text/html"]))
         plain = html.unescape(re.sub(r"[ \t]*<[^>]+>", "", re.sub(r"\s*</t[dh]>\s*", "   ", plain))).strip()
-    return {"kind": "text", "text": text(plain or "")}
+    table = 'class="dataframe"' in text(data.get("text/html", "")) and ("r" if "text/markdown" in data else "python")
+    return {"kind": "text", "text": text(plain or ""), "table": table or None}
 
 
 def split(source):
@@ -276,7 +387,7 @@ def stored(kind, content):
         return {"name": content["name"], **out, "text": split(content["text"])}
     if kind == "error":
         return {"ename": content["ename"], "evalue": content["evalue"], **out, "traceback": content["traceback"]}
-    metadata = {k: v for k, v in content.get("metadata", {}).items() if k != "studio_figure"}
+    metadata = {k: {m: n for m, n in v.items() if m != "studio_night"} if isinstance(v, dict) else v for k, v in content.get("metadata", {}).items() if k != "studio_figure"}
     data = {k: split(v) if isinstance(v, str) and (k.startswith("text/") or k == "image/svg+xml") else v for k, v in content["data"].items()}
     out = {"data": data}
     if kind == "execute_result":
@@ -294,6 +405,7 @@ def read(path):
             raw = f.read()
         nb = json.loads(raw)
     else:
+        import uuid
         nb = {"cells": [{"cell_type": "code", "execution_count": None, "id": uuid.uuid4().hex[:8], "metadata": {}, "outputs": [], "source": []}],
               "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"}, "language_info": {"name": "python"}},
               "nbformat": 4, "nbformat_minor": 5}
@@ -336,6 +448,7 @@ def write():
         else:
             cell = {"cell_type": c["type"], "metadata": {}}
             if (nb["nbformat"], nb.get("nbformat_minor", 0)) >= (4, 5):
+                import uuid
                 cell["id"] = uuid.uuid4().hex[:8]
             if c["type"] == "code":
                 cell = {"cell_type": "code", "execution_count": None, **{k: v for k, v in cell.items() if k != "cell_type"}, "outputs": []}
@@ -351,6 +464,8 @@ def write():
                 else:
                     cell["outputs"].append(o)
             cell["execution_count"] = c.get("count")
+        elif c.get("gone"):
+            cell["outputs"] = [o for o in cell["outputs"] if o["output_type"] != "error"]
         cells.append(cell)
     nb["cells"] = cells
     raw = job["raw"] if nb == json.loads(job["raw"]) else dump(nb)
@@ -368,11 +483,12 @@ def prune():
 
 async def kernel(job):
     prune()
+    import asyncio, signal, subprocess
     from jupyter_client.manager import AsyncKernelManager
     lang, python = job["lang"], job["python"]
     km = AsyncKernelManager(kernel_name={"r": "ir", "python": "python3"}.get(lang) or job["kernel"])
     if lang == "python":
-        if subprocess.run([python, "-c", "import ipykernel"], capture_output=True).returncode:
+        if subprocess.run([python, "-c", "import sys, importlib.util as u; sys.exit(not u.find_spec('ipykernel'))"], capture_output=True).returncode:
             return emit(ev="dead", text=f"{python} has no ipykernel. Install it with:\nuv pip install --python {python} ipykernel")
         km.kernel_spec.argv = [python, "-Xfrozen_modules=off", "-m", "ipykernel_launcher", "-f", "{connection_file}"]
     await km.start_kernel(cwd=job["cwd"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -391,7 +507,7 @@ async def kernel(job):
 
     def prepare():
         if lang == "python":
-            quiet("setup", PYTHON.replace("SOURCE", repr(PYTHON_SOURCE)).replace("PATH", repr(job.get("path"))))
+            quiet("setup", PYTHON.replace("SOURCE", repr(PYTHON_SOURCE)).replace("PATH", repr(job.get("path"))).replace("NIGHT", repr(job.get("night"))))
         elif lang == "r":
             quiet("setup", R + f"\noptions(width = {job['width']})" + ("" if job.get("rich") else "\noptions(jupyter.rich_display = FALSE)"))
 
@@ -439,7 +555,7 @@ async def kernel(job):
             elif kind in ("stream", "display_data", "execute_result", "error", "update_display_data"):
                 update = kind == "update_display_data"
                 kind = "display_data" if kind == "update_display_data" else kind
-                emit(ev="output", id=run, update=update, raw=json.dumps(stored(kind, c), ensure_ascii=False), **shown({"output_type": kind, **c}))
+                emit(ev="output", id=run, update=update, raw=json.dumps(stored(kind, c), ensure_ascii=False), **shown({"output_type": kind, **c}, job.get("night") if lang == "r" else None))
 
     async def finish(parent, part, reply=None):
         got = status.setdefault(parent, {})
@@ -476,7 +592,7 @@ async def kernel(job):
             await asyncio.sleep(1)
             if not restarting and not await km.is_alive():
                 error = km.provisioner and km.provisioner.process
-                emit(ev="dead", text="The kernel stopped." + ("\n" + error.stderr.read().decode(errors="replace")[-2000:] if error and error.stderr else ""))
+                emit(ev="dead", text="The kernel stopped." + ("\n" + re.sub(r"(?m)^.*Kernel is running over TCP.*\n?", "", error.stderr.read().decode(errors="replace"))[-2000:] if error and error.stderr else ""))
                 os._exit(1)
 
     asked, restarting = {}, False
@@ -516,10 +632,17 @@ async def kernel(job):
     await km.shutdown_kernel(now=True)
 
 
-os.makedirs(CACHE, exist_ok=True)
-if sys.argv[1] == "read":
-    read(sys.argv[2])
-elif sys.argv[1] == "write":
-    write()
-else:
-    asyncio.run(kernel(json.loads(sys.argv[2])))
+if __name__ == "__main__":
+    os.makedirs(CACHE, exist_ok=True)
+    if sys.argv[1] == "read":
+        read(sys.argv[2])
+    elif sys.argv[1] == "write":
+        write()
+    elif sys.argv[1] == "vector":
+        print(*filter(vector, sys.argv[2:]), sep="\n")
+    elif sys.argv[1] == "night":
+        for name in sys.argv[4:]:
+            recolor(name, name[:-3] + "night.png", *sys.argv[2:4])
+    else:
+        import asyncio
+        asyncio.run(kernel(json.loads(sys.argv[2])))

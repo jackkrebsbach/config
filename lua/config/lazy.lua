@@ -30,5 +30,12 @@ require("lazy").setup({
   },
   install = { colorscheme = { "habamax" } },
   -- Notify updates once a week
-  checker = { enabled = true, frequency = 60 * 60 * 24 * 7 }
+  checker = { enabled = false, notify = false, frequency = 60 * 60 * 24 * 7 }
 })
+-- lazy's own checker also runs git at every start, which holds up the first keys,
+-- and its notice waits for Enter.
+vim.api.nvim_create_autocmd("User", { pattern = "VeryLazy", once = true, callback = function() require("lazy.manage.checker").schedule() end })
+vim.api.nvim_create_autocmd("User", { pattern = "LazyCheck", callback = vim.schedule_wrap(function()
+  local count = #require("lazy.manage.checker").updated
+  if count > 0 then vim.notify(("Plugin updates: %d. Install with :Lazy update"):format(count)) end
+end) })

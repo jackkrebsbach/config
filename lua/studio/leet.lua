@@ -17,7 +17,7 @@ function M.redo()
   local fence = vim.fn.search("^```{", "cw")
   local close = vim.fn.search("^```$", "nW")
   api.nvim_win_set_cursor(0, { math.max(fence + 1, close - 1), 0 })
-  if text ~= "" then vim.notify(text) end
+  if text ~= "" then vim.defer_fn(function() vim.notify(text) end, 300) end
 end
 
 function M.setup(group)

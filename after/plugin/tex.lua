@@ -5,9 +5,11 @@ local function palette()
   local t = require("phd_writing").theme()
   local light = t.paper == "#ffffff"
   return {
-    bg = t.paper, fg = t.text, line = t.visual, cursor = t.menu, number = t.selection, purple = t.accent,
-    comment = light and "#008000" or "#6A9955", orange = light and "#267F99" or "#4EC9B0",
-    pink = light and "#001080" or "#9CDCFE", yellow = light and "#795E26" or "#DCDCAA",
+    bg = t.paper, fg = t.text, line = t.visual, cursor = t.menu, number = t.selection,
+    -- Commands and brackets are dimmer than the text and symbols between them.
+    purple = light and t.accent or "#a893dc", delim = light and t.text or "#858585",
+    comment = light and "#008000" or "#6f8f63", orange = light and "#267F99" or "#67b3a3",
+    pink = light and "#001080" or "#83a9c2", yellow = light and "#795E26" or "#cfc9a3",
   }
 end
 
@@ -55,8 +57,8 @@ local function define_tex_highlights()
   set("@markup.heading.1",      { fg = d.fg, bold = true })
   set("@variable",              { fg = d.fg })
   set("@variable.parameter",    { fg = d.orange })
-  set("@punctuation.bracket",   { fg = d.fg })
-  set("@punctuation.delimiter", { fg = d.fg })
+  set("@punctuation.bracket",   { fg = d.delim })
+  set("@punctuation.delimiter", { fg = d.delim })
   set("@markup.italic",         { italic = true })
   set("@markup.strong",         { bold = true })
 
@@ -85,7 +87,7 @@ local function define_tex_highlights()
   set("texMathZoneX",  { fg = d.yellow })
   set("texMathDelim",  { fg = d.yellow })
   set("texComment",    { fg = d.comment, italic = true })
-  set("texDelim",      { fg = d.fg })
+  set("texDelim",      { fg = d.delim })
   set("texTitleArg",   { fg = d.fg, bold = true })
   set("texPartArgTitle", { fg = d.fg, bold = true })
 end

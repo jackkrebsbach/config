@@ -223,7 +223,8 @@ local function handle(req)
     return { title = ref.title, abstract = ref.abstractNote, label = table.concat(labels(req.key)[req.key], " "), uri = "zotero://select/" .. library(ref) .. ref.zotkey }
   end
   local files, err = zot.get_attachment(req.key)
-  if not files then return nil, err end
+  -- Zotcite calls an empty answer a failed query.
+  if not files then return nil, err == "SQL query failed" and "No PDF attachment on this paper." or err end
   local pdfs = {}
   for _, file in ipairs(files) do
     if file.path:lower():match("%.pdf$") then

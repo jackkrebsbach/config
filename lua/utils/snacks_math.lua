@@ -12,7 +12,7 @@ local toplevel = { align = true, equation = true, gather = true, multline = true
 local before_scroll
 vim.on_key(function(_, typed)
   local key = typed and typed ~= "" and vim.fn.keytrans(typed) or "<MouseMove>"
-  if key:find("ScrollWheel") then
+  if key:find("ScrollWheel") or key == "<C-E>" or key == "<C-Y>" then
     before_scroll = before_scroll or vim.api.nvim_win_get_cursor(0)
   elseif key ~= "<MouseMove>" then
     before_scroll = nil
@@ -67,13 +67,18 @@ function M.setup()
     for _, img in pairs(self.imgs) do
       if img.opts.conceal then
         local inside = cursor_inside(img)
-        if inside then source = true; img:hide() else img:show() end
+        if inside then source = true end
+        -- At once: Snacks waits a moment, which shows half of the source first.
+        if inside ~= (img.hidden or false) and img:ready() then Snacks.image.placement.update(img) end
         local r = img.opts.range
         if not inside and r and row >= r[1] and row <= r[3] then rendered = true end
       end
     end
-    local cc = rendered and "nic" or not source and M.marks and M.marks(row) or ""
+    local cc = (rendered or not source) and M.marks and M.marks(row) or ""
+    -- Changing the option redraws the window, so wait for insert mode.
+    if rendered and (cc == "" or vim.fn.mode() ~= "n") then cc = "nic" end
     if vim.wo.concealcursor ~= cc then vim.wo.concealcursor = cc end
+    require("utils.sideways").source(rendered and vim.fn.mode() == "i")
     if M.moved then M.moved() end
   end
 

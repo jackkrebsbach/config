@@ -1,67 +1,70 @@
--- Finds places by their words. TeX's own positions can't see inside a title or
--- an abstract, and only know the line, not the word.
+-- The source as it reads on the page, so the two can be lined up. TeX's own
+-- positions only know the line, and can't see inside a title.
 local M = {}
-local hidden = {}
-for name in ("cite citep citet parencite textcite ref eqref cref autoref label input include includegraphics bibliography bibliographystyle begin end usepackage documentclass"):gmatch("%a+") do hidden[name] = true end
+local hidden, signs = {}, {}
+for name in ("cite citep citet parencite textcite ref eqref cref Cref autoref label input include includegraphics bibliography bibliographystyle begin end usepackage documentclass hspace vspace color setlength setcounter"):gmatch("%a+") do hidden[name] = true end
+for name, sign in ("alpha α beta β gamma γ delta δ epsilon ε varepsilon ε zeta ζ eta η theta θ vartheta θ iota ι kappa κ lambda λ mu μ nu ν xi ξ pi π varpi π rho ρ varrho ρ sigma σ varsigma σ tau τ upsilon υ phi φ varphi φ chi χ psi ψ omega ω partial ∂ nabla ∇ infty ∞"):gmatch("(%a+) (%S+)") do signs[name] = { sign } end
+for name in ("log ln exp min max sup inf lim det arg dim ker sin cos tan"):gmatch("%a+") do signs[name] = vim.split(name, "") end
 
--- The letters of the source as they appear on the page, and where each one is.
-function M.letters(lines)
+-- The letters in these rows, and where each one is.
+function M.letters(lines, first, last)
   local text, rows, cols = {}, {}, {}
-  for row, line in ipairs(lines) do
-    local i = 1
+  local function add(letter, row, col) text[#text + 1], rows[#rows + 1], cols[#cols + 1] = letter, row, col end
+  for row = math.max(1, first), math.min(#lines, last) do
+    local line, i = lines[row], 1
+    -- Titles for the PDF's properties don't show, and running heads repeat what does.
+    if line:find("^%s*pdf%a+%s*=") or line:find("^%s*\\headers") or line:find("^%s*\\mark%a+") then line = "" end
     while i <= #line do
       local char = line:sub(i, i)
       if char == "%" then break end
       local name = line:match("^\\(%a+)", i)
       if name then
+        for _, letter in ipairs(signs[name] or signs[name:lower()] or {}) do add(letter, row, i - 1) end
         i = i + #name + 1
-        if hidden[name] then i = line:match("^%*?%b[]%s*%b{}()", i) or line:match("^%*?%s*%b{}()", i) or i end
-      elseif char == "\\" then i = i + 2
-      elseif char == "$" then i = line:match("^%$+[^$]*%$+()", i) or i + 1
-      else
-        if char:find("%w") then
-          text[#text + 1], rows[#rows + 1], cols[#cols + 1] = char:lower(), row, i - 1
+        if hidden[name] then 
+          i = line:match("^%*?%b[]%s*%b{}()", i) or line:match("^%*?%s*%b{}()", i) or i
+          i = line:match("^%[[htbpH!]+%]()", i) or i
         end
+      elseif char == "\\" then i = i + 2
+      else
+        if char:find("%w") then add(char:lower(), row, i - 1) end
         i = i + 1
       end
     end
   end
-  return table.concat(text), rows, cols
+  return text, rows, cols
 end
 
--- Where `near` (letters from the page, clicked at `at`) is in the source.
-function M.find(lines, near, at, line)
-  local text, rows, cols = M.letters(lines)
-  for _, size in ipairs({ 60, 40, 28, 20, 14, 10, 6 }) do
-    if size <= #near then
-      for from = math.max(1, at - size + 1), math.min(at, #near - size + 1), math.max(1, math.floor(size / 5)) do
-        local part, best, start = near:sub(from, from + size - 1), nil, 1
-        while true do
-          local hit = text:find(part, start, true)
-          if not hit then break end
-          local place = hit + at - from
-          local far = math.abs(rows[place] - line)
-          if (size >= 14 or far < 15) and (not best or far < best.far) then best = { row = rows[place], col = cols[place], far = far } end
-          start = hit + 1
-        end
-        if best then return best.row, best.col end
-      end
-    end
+-- The first line of a main file or preamble that can show up on the page.
+function M.first(lines)
+  for row, line in ipairs(lines) do
+    if line:find("^%s*\\title") or line:find("^%s*\\author") or line:find("\\begin{document}", 1, true) then return row end
   end
 end
 
 -- The letters around the cursor, to look for on the page.
 function M.around(lines, row, col)
-  -- A line that only opens an argument, such as \abstract{, stands for what follows.
-  if lines[row]:find("^%s*\\%a+%s*{%s*$") and lines[row + 1] then row, col = row + 1, 0 end
-  local text, rows, cols = M.letters(lines)
+  if lines[row]:find("^%s*\\bibliography") or lines[row]:find("^%s*\\printbibliography") then
+    local class = table.concat(lines, "\n", 1, math.min(#lines, 20)):match("\n?%s*\\documentclass[^{]*{([^}]*)}") or ""
+    local long = class:find("book") or class:find("rep") or class:find("thes")
+    return { text = long and "bibliography" or "references", at = 0 }
+  end
+  local text, rows, cols = M.letters(lines, row - 80, row + 80)
   local at
   for i, r in ipairs(rows) do
-    if r == row and (not at or cols[i] <= col) then at = i elseif r > row then break end
+    if r < row then at = i
+    elseif r == row then
+      if not at or rows[at] < row or cols[at] < col then at = i end
+    else
+      if not at or rows[at] < row and not lines[row]:find("^%s*\\end") then at = i end
+      break
+    end
   end
-  if not at then return end
-  local from = math.max(1, at - 60)
-  return { text = text:sub(from, at + 60), at = at - from }
+  if not at then return { text = "", at = 0 } end
+  -- What follows a figure in the source is often elsewhere on the page.
+  local from = math.max(1, at - 80)
+  local last = rows[at] < row and at or math.min(#text, at + 80)
+  return { text = table.concat(text, "", from, last), at = at - from }
 end
 
 return M

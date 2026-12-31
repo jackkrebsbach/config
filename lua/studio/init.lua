@@ -8,24 +8,37 @@ local group = api.nvim_create_augroup("Studio", {})
 local langs = { python = "python", r = "r" }
 local enabled = true
 
+local function mix(from, to, amount)
+  local out = "#"
+  for i = 2, 6, 2 do
+    local a, b = tonumber(from:sub(i, i + 1), 16), tonumber(to:sub(i, i + 1), 16)
+    out = out .. ("%02x"):format(math.floor(a + (b - a) * amount + 0.5))
+  end
+  return out
+end
+
 local function colors()
   local t = require("phd_writing").theme()
   local light = t.paper == "#ffffff"
+  local code_colors = require("phd_writing").code_palette(light and "light" or "dark")
+  local hint, red, green, yellow = light and "#a9a7a2" or "#6f6f6f", light and "#c0392b" or "#f47067", light and "#2e8b57" or "#7bc58e", light and "#a66f00" or "#e2b86b"
   for name, spec in pairs({
     Bar = { bg = t.paper }, Tab = { fg = t.text, bold = true }, Text = { fg = t.text }, Muted = { fg = t.muted }, Rule = { fg = t.selection },
-    Accent = { fg = t.accent, bold = true }, Code = { bg = t.code }, Input = { fg = t.text, bg = t.menu }, Hint = { fg = light and "#a9a7a2" or "#6f6f6f" }, Cell = { fg = t.accent, bold = true },
-    Red = { fg = light and "#c0392b" or "#f47067" }, Green = { fg = light and "#2e8b57" or "#7bc58e" }, Yellow = { fg = light and "#a66f00" or "#e2b86b" },
+    Accent = { fg = t.accent, bold = true }, Code = { bg = t.code }, Input = { fg = t.text, bg = t.menu }, Hint = { fg = hint }, Cell = { fg = t.accent, bold = true, nocombine = true },
+    Red = { fg = red }, Green = { fg = green }, Yellow = { fg = yellow },
     Blue = { fg = light and "#0b6e99" or "#79b8ff" }, Magenta = { fg = t.accent }, Cyan = { fg = light and "#267f99" or "#4ec9b0" },
-    Name = { fg = light and "#001080" or "#9CDCFE" }, Type = { fg = light and "#267F99" or "#4EC9B0" }, Number = { fg = light and "#098658" or "#B5CEA8" },
+    Name = { fg = code_colors.variable }, Type = { fg = code_colors.type }, Number = { fg = code_colors.number },
+    Edge = { fg = t.accent, bg = t.code }, Head = { fg = t.muted, bold = true }, Fail = { fg = red, bold = true }, Edited = { fg = mix(yellow, hint, 0.3) },
+    Fault = { bg = mix(t.code, red, 0.1) }, FaultEdge = { fg = red, bg = mix(t.code, red, 0.1) }, Fade1 = { fg = mix(t.text, t.paper, 0.3) }, Fade2 = { fg = mix(t.text, t.paper, 0.52) }, Fade3 = { fg = mix(t.text, t.paper, 0.7) },
+    Pulse1 = { fg = mix(t.accent, t.code, 0.65) }, Pulse2 = { fg = mix(t.accent, t.code, 0.52) }, Pulse3 = { fg = mix(t.accent, t.code, 0.39) },
+    Pulse4 = { fg = mix(t.accent, t.code, 0.26) }, Pulse5 = { fg = mix(t.accent, t.code, 0.13) }, Pulse6 = { fg = t.accent },
+    Green1 = { fg = mix(green, hint, 0.3) }, Green2 = { fg = mix(green, hint, 0.55) }, Green3 = { fg = mix(green, hint, 0.8) },
   }) do api.nvim_set_hl(0, "Studio" .. name, spec) end
   for name, spec in pairs({
     WinBar = { bg = t.paper }, WinBarNC = { bg = t.paper }, WinSeparator = { fg = t.selection, bg = t.paper },
     LineNr = { fg = t.selection }, LineNrAbove = { fg = t.selection }, LineNrBelow = { fg = t.selection }, CursorLineNr = { fg = t.muted },
     SignColumn = { bg = t.paper }, FloatBorder = { fg = t.selection, bg = t.menu }, FloatTitle = { fg = t.muted, bg = t.menu },
     SnacksImageMath = { fg = t.text },
-    DiagnosticUnderlineError = { undercurl = true, sp = light and "#E51400" or "#F14C4C" }, DiagnosticUnderlineWarn = { undercurl = true, sp = light and "#BF8803" or "#CCA700" },
-    DiagnosticUnderlineHint = {}, DiagnosticUnnecessary = { fg = t.muted },
-    DiagnosticVirtualTextError = { fg = light and "#c0392b" or "#f47067" }, DiagnosticVirtualTextWarn = { fg = light and "#a66f00" or "#e2b86b" },
   }) do api.nvim_set_hl(0, name, spec) end
 end
 
@@ -86,15 +99,36 @@ function M.bar()
     s and not session.console_open() and session.label(s) or "")
 end
 
+-- Mark the line of a script that failed, until it is changed.
+local function mark_fault(buf, start, fault)
+  for _, frame in ipairs(fault.frames) do
+    local at = start + frame.line - 1
+    frame.code = frame.code or vim.trim(api.nvim_buf_get_lines(buf, at, at + 1, false)[1] or "")
+    if frame.cell == fault.frames[1].cell and vim.trim(api.nvim_buf_get_lines(buf, at, at + 1, false)[1] or "") == frame.code then
+      local id = api.nvim_buf_set_extmark(buf, ticks, at, 0, { line_hl_group = "StudioFault", invalidate = true })
+      api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { buffer = buf, callback = function()
+        local row = api.nvim_buf_get_extmark_by_id(buf, ticks, id, {})[1]
+        if row and vim.trim(api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or "") == frame.code then return end
+        api.nvim_buf_del_extmark(buf, ticks, id)
+        return true
+      end })
+    end
+  end
+end
+
 -- Run some rows, with a tick and any one-line result beside the last of them.
-local function run_rows(first, last, keep)
+-- In a notebook, longer output goes below the cell instead of to the console.
+local function run_rows(first, last, keep, cell)
   local buf = api.nvim_get_current_buf()
   local s = get_session(buf)
-  session.show(s)
+  if not cell then session.show(s) end
+  while cell and last > first and not vim.fn.getline(first):find("%S") do first = first + 1 end
   while last > first and not vim.fn.getline(last):find("%S") do last = last - 1 end
   local lines = api.nvim_buf_get_lines(buf, first - 1, last, false)
   local old = api.nvim_buf_get_extmarks(buf, ticks, { first - 1, 0 }, { last - 1, -1 }, {})
   local mark, text, several, finished = api.nvim_buf_set_extmark(buf, ticks, last - 1, 0, { invalidate = true }), "", false, false
+  local fault, step, below
+  if cell then step, below = notebook.step(buf, cell, first, last, mark) end
   local function show(chunks)
     for _, before in ipairs(old) do api.nvim_buf_del_extmark(buf, ticks, before[1]) end
     old = {}
@@ -104,15 +138,20 @@ local function run_rows(first, last, keep)
   vim.defer_fn(function()
     if not finished and api.nvim_buf_is_valid(buf) then show({ { "  …", "StudioMuted" } }) end
   end, 200)
-  session.run(s, table.concat(lines, "\n"), { keep = keep, on = function(ev)
+  session.run(s, table.concat(lines, "\n"), { keep = keep, echo = not cell, on = function(ev)
+    if below then below(ev) end
     if ev.ev == "output" and ev.kind == "text" then text = text .. ev.text end
+    fault = fault or ev.error
     if ev.ev ~= "done" or not api.nvim_buf_is_valid(buf) then return end
     finished = true
     text = session.plain(vim.trim(text))
     several = text:find("\n") or vim.fn.strwidth(text) > 60 or text:find("^%[?<")
     local sign, hl = "✓", "StudioGreen"
-    if ev.status == "error" then sign, hl = "✗", "StudioRed" elseif ev.status ~= "ok" then sign, hl = "–", "StudioMuted" end
-    show({ { "  " .. sign, hl }, { not several and text ~= "" and " " .. text or "", "StudioMuted" } })
+    if ev.status == "error" or step and step.failed then sign, hl = "✗", "StudioRed" elseif ev.status ~= "ok" then sign, hl = "–", "StudioMuted" end
+    if step then return show({ { "  " .. sign, hl }, { step.beside ~= "" and " " .. step.beside or "", "StudioMuted" } }) end
+    show({ { "  " .. sign, hl }, { fault and " " .. fault.name .. ": " .. fault.message:sub(1, 100) .. (#fault.message > 100 and "…" or "") or not several and text ~= "" and " " .. text or "", "StudioMuted" } })
+    local row = api.nvim_buf_get_extmark_by_id(buf, ticks, mark, {})[1]
+    if fault and row then mark_fault(buf, row - last + first, fault) end
   end })
 end
 
@@ -157,7 +196,7 @@ local function run_line()
   local found = cell and code.statements(buf, lang, cell) or {}
   for i, each in ipairs(found) do
     if each.last >= row then
-      run_rows(each.first, each.last, true)
+      run_rows(each.first, each.last, true, cell.fence and cell)
       if found[i + 1] then
         local first = found[i + 1].first
         api.nvim_win_set_cursor(0, { first, vim.fn.indent(first) })
@@ -170,7 +209,12 @@ end
 local function run_selection()
   local first, last = vim.fn.line("v"), vim.fn.line(".")
   api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
-  run_rows(math.min(first, last), math.max(first, last), true)
+  first, last = math.min(first, last), math.max(first, last)
+  local buf = api.nvim_get_current_buf()
+  if not notebook.open[buf] then return run_rows(first, last, true) end
+  for _, cell in ipairs(code.cells(buf, buffer_lang(buf))) do
+    if cell.first <= last and cell.last >= first then run_rows(math.max(first, cell.first), math.min(last, cell.last), true, cell) end
+  end
 end
 
 local function new_cell()
@@ -188,18 +232,28 @@ local function toggle_panes()
 end
 
 local function draw_rules(buf, lang)
+  local cells = vim.tbl_filter(function(cell) return cell.mark end, code.cells(buf, lang))
+  local drawn, same = api.nvim_buf_get_extmarks(buf, rules, 0, -1, {}), true
+  for i, cell in ipairs(cells) do same = same and drawn[i] and drawn[i][2] == cell.mark - 1 end
+  -- Drawing them again would redraw every line on the screen.
+  if same and #drawn == #cells then return end
   api.nvim_buf_clear_namespace(buf, rules, 0, -1)
-  for _, cell in ipairs(code.cells(buf, lang)) do
-    if cell.mark then
-      api.nvim_buf_set_extmark(buf, rules, cell.mark - 1, 0, { line_hl_group = "StudioCell", virt_text = { { " " .. ("─"):rep(300), "StudioRule" } }, priority = 200 })
-    end
+  for _, cell in ipairs(cells) do
+    api.nvim_buf_set_extmark(buf, rules, cell.mark - 1, 0, { line_hl_group = "StudioCell", virt_text = { { " " .. ("─"):rep(300), "StudioRule" } }, priority = 200 })
   end
 end
 
--- Completion and hover inside notebook cells, as in the vault.
+-- Completion and hover inside notebook cells, as in the vault. Starting them
+-- takes a moment, so wait until the cursor rests or typing starts.
+local rest = assert(vim.uv.new_timer())
+local function r_code(buf)
+  return vim.tbl_map(function(cell) return { first = cell.first, lines = api.nvim_buf_get_lines(buf, cell.first - 1, cell.last, false) } end,
+    notebook.open[buf] and code.cells(buf, "r") or { { first = 1, last = -1 } })
+end
 local function otter(buf)
   local lang = buffer_lang(buf)
   if not langs[lang] or not code.at(code.cells(buf, lang), vim.fn.line(".")) then return end
+  if lang == "r" then require("studio.names").watch(buf, r_code) end
   local otter = require("otter")
   local raft = require("otter.keeper").rafts[buf]
   if not raft or not raft.buffers[lang] then
@@ -208,6 +262,14 @@ local function otter(buf)
     end
     otter.activate({ lang }, true, lang == "python")
     for _, namespace in pairs(require("otter.keeper").rafts[buf].diagnostics_namespaces) do require("studio.pyrefly").show(namespace) end
+    return
+  end
+  -- Loading the notebook again leaves Otter with the text from before.
+  local parser = vim.treesitter.get_parser(buf)
+  if raft.parser ~= parser then
+    raft.parser, raft.last_changetick = parser, nil
+    require("otter.keeper").sync_raft(buf)
+    vim.lsp.buf_attach_client(buf, raft.otterls.client_id)
   end
 end
 
@@ -220,7 +282,7 @@ local function dress(buf)
   colors()
   local options = { signcolumn = "no", cursorline = false, scrolloff = 3, smoothscroll = true, winbar = "%{%v:lua.require'studio'.bar()%}", fillchars = "eob: ,lastline: ", statusline = session.rule }
   if notebook.open[buf] then
-    for name, value in pairs({ number = false, relativenumber = false, wrap = true, linebreak = true, breakindent = true, conceallevel = 2, statuscolumn = "%{%v:lua.require'studio.notebook'.margin()%}" }) do options[name] = value end
+    for name, value in pairs({ number = true, numberwidth = 5, relativenumber = false, wrap = true, linebreak = true, breakindent = true, breakindentopt = "list:-1", conceallevel = 2, statuscolumn = "%{%v:lua.require'studio.notebook'.margin()%}" }) do options[name] = value end
   end
   for name, value in pairs(options) do vim.wo[win][0][name] = value end
 end
@@ -228,6 +290,8 @@ end
 local function attach(buf)
   if vim.b[buf].studio or #api.nvim_list_uis() == 0 then return end
   vim.b[buf].studio = true
+  -- Looking for a bracket that has no match would hold up typing.
+  vim.b[buf].matchparen_insert_timeout = 8
   local lang = buffer_lang(buf)
   local function map(keys, action, desc, mode) vim.keymap.set(mode or "n", keys, action, { buffer = buf, desc = desc }) end
   local function with(action) return function() action(get_session(buf)) end end
@@ -255,6 +319,10 @@ local function attach(buf)
     local cell = code.at(code.cells(buf, lang), vim.fn.line("."))
     if notebook.open[buf] and cell then notebook.show_output(buf, cell) end
   end, "Whole output")
+  map("<leader>re", function()
+    local cell = code.at(code.cells(buf, lang), vim.fn.line("."))
+    if notebook.open[buf] and cell then notebook.clear(buf, cell) end
+  end, "Erase cell output")
   map("<leader>of", outline.toggle, "Outline")
   map("<leader>ol", function() require("phd_writing").toggle() end, "Light or dark")
   map("<leader>ow", function()
@@ -271,28 +339,39 @@ local function attach(buf)
   map("[r", function() jump(-1) end, "Previous cell")
 
   local nb = notebook.open[buf]
-  local function redraw() if nb then notebook.decorate(buf) else draw_rules(buf, lang) end end
+  local function redraw() if nb then notebook.redraw(buf) else draw_rules(buf, lang) end end
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, { group = group, buffer = buf, callback = redraw })
   api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, { group = group, buffer = buf, callback = function()
     vim.schedule(function()
       if api.nvim_get_current_buf() ~= buf then return end
       session.evict(buf)
       dress(buf)
+      session.back(get_session(buf))
+      require("phd_writing").fit()
       outline.sync()
       if session.is_open() then session.swap(get_session(buf)) end
     end)
   end })
   if nb then
+    require("utils.fences").attach(buf)
     local links = require("studio.links")
     map("<CR>", function() links.follow(notebook.open[buf]) end, "Open link")
     map("]o", function() links.jump(notebook.open[buf], 1) end, "Next link")
     map("[o", function() links.jump(notebook.open[buf], -1) end, "Previous link")
-    api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "InsertEnter", "InsertLeave" }, { group = group, buffer = buf, callback = function()
+    api.nvim_create_autocmd("WinScrolled", { group = group, buffer = buf, callback = function()
+      local equations = notebook.open[buf].equations
+      if equations then equations:update() end
+    end })
+    api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "InsertEnter", "InsertLeave" }, { group = group, buffer = buf, callback = function(ev)
       notebook.moved(buf)
-      otter(buf)
+      if ev.event ~= "CursorMoved" then return otter(buf) end
+      rest:start(100, 0, vim.schedule_wrap(function() if api.nvim_get_current_buf() == buf then otter(buf) end end))
     end })
   else
+    if lang == "r" then require("studio.names").watch(buf, r_code) end
     redraw()
+    -- Longer files would otherwise show first without colors.
+    if vim.treesitter.highlighter.active[buf] then vim.treesitter.get_parser(buf):parse() end
   end
   dress(buf)
   -- A tick is about the code that ran, so it goes when that code changes.
@@ -301,42 +380,34 @@ local function attach(buf)
   end })
 end
 
--- Suggest what VS Code would: names that start like the typed word, without
--- R's internal methods or deprecated names, and with whole packages last.
+-- Suggest only names that start like the typed word.
 local function tidy_completion()
   local match = require("studio.match")
   match.setup()
-  local sources, methods = require("blink.cmp.config").sources, nil
-  local transform, kinds = sources.transform_items, vim.lsp.protocol.CompletionItemKind
-  local function find_methods()
-    methods = {}
-    local text = [[for (p in c("base", "stats", "utils", "graphics")) for (n in grep(".", getNamespaceExports(p), fixed = TRUE, value = TRUE))
-      if (isS3method(n, envir = asNamespace(p))) cat(n, "\n", sep = "")]]
-    vim.system({ "Rscript", "--vanilla", "-e", text }, { text = true }, function(result)
-      for name in result.stdout:gmatch("[^\n]+") do methods[name] = true end
-    end)
-  end
+  local sources = require("blink.cmp.config").sources
+  local transform = sources.transform_items
   sources.transform_items = function(ctx, items)
     items = transform(ctx, items)
     if match.python(ctx.bufnr) then return match.items(ctx, items) end
     local lang = langs[vim.bo[ctx.bufnr].filetype]
     if not lang then return items end
-    local r, line = lang == "r", ctx.line:sub(1, ctx.cursor[2])
-    if r and not methods then find_methods() end
-    local start = line:match(r and "([%w._]*)$" or "([%w_]*)$"):sub(1, 1):lower()
-    local loading = r and (line:find("library%([%w._]*$") or line:find("require%([%w._]*$"))
-    return vim.tbl_filter(function(item)
-      if item.source_id ~= "lsp" then return true end
-      if loading and item.kind ~= kinds.Module then return false end
-      if r and item.kind == kinds.Module and not loading then item.score_offset = -20 end
-      return item.label:sub(1, #start):lower() == start and not (r and (methods[item.label] or item.label:find("%w_$")))
-    end, items)
+    if lang == "r" then return require("studio.r_menu").items(ctx, items, { ctx.bufnr }) end
+    local start = ctx.line:sub(1, ctx.cursor[2]):match("([%w_]*)$"):sub(1, 1):lower()
+    return vim.tbl_filter(function(item) return item.source_id ~= "lsp" or item.label:sub(1, #start):lower() == start end, items)
   end
   require("blink.cmp").add_source_provider("studio", { name = "Console", module = "studio.complete" })
   require("blink.cmp").add_source_provider("live", { name = "Session", module = "studio.live" })
   sources.per_filetype.studio_input = { "studio" }
   sources.per_filetype.python = { "lsp", "live", "path" }
-  sources.per_filetype.markdown = { inherit_defaults = true, "live" }
+  require("blink.cmp").add_filetype_source("markdown", "live")
+  require("blink.cmp").add_filetype_source("r", "live")
+  -- Only the kernel knows what comes after x$, and R's language server is slow to say so.
+  local lib = require("blink.cmp.sources.lib")
+  local enabled_ids = lib.get_enabled_provider_ids
+  lib.get_enabled_provider_ids = function(mode)
+    if mode ~= "cmdline" and require("studio.live").here() then return { "live" } end
+    return enabled_ids(mode)
+  end
 end
 
 local pyrefly = require("studio.pyrefly")
@@ -347,9 +418,10 @@ local function setup_servers()
     on_dir(vim.fs.root(buf, { ".git", "pyproject.toml", "DESCRIPTION" }) or vim.fs.dirname(name))
   end
   vim.lsp.config("studio_python", {
-    cmd = pyrefly.cmd, filetypes = { "python" }, root_dir = root,
+    cmd = pyrefly.cmd, filetypes = { "python" }, root_dir = root, handlers = pyrefly.handlers,
     before_init = function(params, config)
-      config.settings = pyrefly.settings(find_python(vim.fs.dirname(api.nvim_buf_get_name(0))))
+      local dir = vim.fs.dirname(api.nvim_buf_get_name(0))
+      config.settings = pyrefly.settings(find_python(dir), pyrefly.mode(dir))
       params.initializationOptions = config.settings.python
     end,
     on_init = function(client)
@@ -383,26 +455,36 @@ function M.setup()
     notebook.read(ev.buf, vim.fn.fnamemodify(ev.match, ":p"))
     if not notebook.open[ev.buf] then return end
     vim.bo[ev.buf].filetype = "markdown"
+    vim.bo[ev.buf].indentexpr, vim.bo[ev.buf].indentkeys = "v:lua.require'studio.notebook'.indent()", "o,O"
+    vim.bo[ev.buf].formatlistpat = [[^\s*\%([-*+]\|\d\+[.)]\)\s\+]]
     attach(ev.buf)
     if not vim.treesitter.highlighter.active[ev.buf] then vim.treesitter.start(ev.buf, "markdown") end
     require("phd_writing").show_fences(ev.buf)
-    -- Lines hidden before that would stay hidden, along with their output.
-    api.nvim_buf_clear_namespace(ev.buf, api.nvim_create_namespace("nvim.treesitter.highlighter"), 0, -1)
+    require("utils.sideways").attach(ev.buf)
+    vim.keymap.set({ "n", "x", "i" }, "<LeftMouse>", function()
+      return "<LeftMouse>" .. require("utils.sideways").click(function(mouse)
+        local nb = notebook.open[vim.fn.winbufnr(mouse.winid)]
+        return unpack(nb and nb.flow and nb.flow.drawn[mouse.line] or {})
+      end)
+    end, { buffer = ev.buf, expr = true })
     Snacks.image.setup()
     M.hide_strut()
-    Snacks.image.doc.attach(ev.buf)
-    notebook.draw(ev.buf)
+    local equations = require("phd_writing").prepare_images(ev.buf)
+    if not equations then Snacks.image.doc.attach(ev.buf) end
     if vim.fn.getline(1):find("^[`#]") and vim.fn.line("$") > 1 then api.nvim_win_set_cursor(0, { 2, 0 }) end
-    -- Wait for iTerm to change the font, which changes the number of columns.
-    vim.defer_fn(function()
-      if api.nvim_get_current_buf() == ev.buf and enabled then session.show(get_session(ev.buf)) end
-    end, 400)
+    notebook.draw(ev.buf)
+    if equations then
+      notebook.open[ev.buf].equations, equations.span = equations, nil
+      equations:update()
+    end
   end)
+  on("WinEnter", "*", function() vim.schedule(session.leave) end)
   on("BufWinEnter", "*", function(ev)
     vim.schedule(function()
       if not api.nvim_buf_is_valid(ev.buf) then return end
       outline.evict(ev.buf)
       session.evict(ev.buf)
+      session.leave()
     end)
   end)
   on("BufWriteCmd", "*.ipynb", function(ev) notebook.write(ev.buf, vim.fn.fnamemodify(ev.match, ":p")) end)
@@ -416,8 +498,10 @@ function M.setup()
     colors()
     session.draw_side()
     -- Equations are images, so they have to be drawn again in the new color.
-    for buf in pairs(notebook.open) do
-      notebook.draw_titles(buf)
+    for buf, nb in pairs(notebook.open) do
+      notebook.replace_images(buf)
+      notebook.decorate(buf)
+      if nb.equations then nb.equations.span = nil end
       if vim.fn.exists("#snacks.image.inline." .. buf) == 1 then api.nvim_exec_autocmds("BufWinEnter", { group = "snacks.image.inline." .. buf, buffer = buf }) end
     end
   end)
